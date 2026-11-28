@@ -1,0 +1,147 @@
+--- a/sw/apps/test_mbwb_esp_image_freertos.c
++++ b/sw/apps/test_mbwb_esp_image_freertos.c
+@@ -10,10 +10,13 @@
+  * in the ESP32 serial monitor.
+  *
+  * IMAGE protocol (must match PlatformIO/ESP32_bridge/src/main.c):
+- *   1. ESP32 mailbox 0x02IILL00: II = image index, LL = expected class
++ *   1. ESP32 mailbox 0x02IILLDD: II = image index, LL = expected class
++ *      DD = 0 (legacy RGB565), 16 (RGB565), or 24 (RGB888).
+  *      (0 bird, 1 cat, 2 dog, 3 horse, 0xFF unknown).
+  *   2. This app sets STATUS_IMAGE in the user status word when it is ready.
+- *   3. The ESP32 WRITEs 204,800 bytes: RGB565, high byte first, row-major.
++ *   3. The ESP32 WRITEs 204,800 RGB565 or 307,200 RGB888 bytes, row-major.
++ *      RGB565 is high byte first; RGB888 is R, G, B, with no alpha.
++ *      USER bit 0x0008 advertises this extension; the SPI header is unchanged.
+  *   4. This app clears STATUS_IMAGE and replies
+  *        "IMAGE <II> <bytes> bytes crc32=<hex>\r\n"
+  *      then classifies the image and replies
+@@ -68,7 +71,7 @@
+ 
+ #define IMG_W               320U
+ #define IMG_H               320U
+-#define IMG_ROW_BYTES       (IMG_W * 2U)
++#define IMG_ROW_BYTES       (IMG_W * 3U) /* maximum: RGB888 */
+ #define CNN_W               64U
+ #define CNN_BLOCK           (IMG_W / CNN_W)                 /* 5 */
+ #define CNN_ID_VALUE        0x434E4E33U                     /* "CNN3" */
+@@ -93,6 +96,7 @@
+ /* ESP32 link: must match PlatformIO/ESP32_bridge/src/main.c */
+ #define STATUS_READY        0x0001U
+ #define STATUS_IMAGE        0x0004U
++#define STATUS_RGB888       0x0008U /* capability, always advertised */
+ #define MBOX_CMD(w)         ((w) >> 24)
+ #define MBOX_IMAGE          0x02U
+ 
+@@ -327,17 +331,27 @@
+     return true;
+ }
+ 
+-/* Add one RGB565 row to the 5x5 block sums; emit a CNN row every 5th image row. */
+-static void downscale_row(u32 row)
++/* Preserve full RGB888 precision for CNN input; only the LCD uses RGB565. */
++static void downscale_row(u32 row, u32 depth)
+ {
+     u32 bx = 0, sub = 0;
+ 
+     for (u32 x = 0; x < IMG_W; x++) {
+-        u32 p  = row_px[x];
+-        u32 r5 = p >> 11, g6 = (p >> 5) & 0x3FU, b5 = p & 0x1FU;
+-        acc_r[bx] += (u16)((r5 << 3) | (r5 >> 2));
+-        acc_g[bx] += (u16)((g6 << 2) | (g6 >> 4));
+-        acc_b[bx] += (u16)((b5 << 3) | (b5 >> 2));
++        if (depth == 24U) {
++            /* Preserve all source channel bits for the 5x5 CNN averages.
++             * row_px is only the quantized LCD copy of these RGB888 bytes. */
++            acc_r[bx] += row_bytes[3U * x];
++            acc_g[bx] += row_bytes[3U * x + 1U];
++            acc_b[bx] += row_bytes[3U * x + 2U];
++        } else {
++            /* Legacy RGB565 expands 5/6-bit channels to 8-bit values before
++             * accumulating; the existing averaging stage below is unchanged. */
++            u32 p = row_px[x];
++            u32 r5 = p >> 11, g6 = (p >> 5) & 0x3FU, b5 = p & 0x1FU;
++            acc_r[bx] += (u16)((r5 << 3) | (r5 >> 2));
++            acc_g[bx] += (u16)((g6 << 2) | (g6 >> 4));
++            acc_b[bx] += (u16)((b5 << 3) | (b5 >> 2));
++        }
+         if (++sub == CNN_BLOCK) { sub = 0; bx++; }
+     }
+ 
+@@ -355,8 +369,11 @@
+ 
+ /* ---------------- one image ---------------- */
+ 
+-static void receive_image(u32 index, u32 label)
+-{
++static void receive_image(u32 index, u32 label, u32 depth)
++{
++    /* Consume the declared wire length, not the maximum row buffer size.
++     * RGB565 rows are 640 bytes; RGB888 rows are 960, with no padding. */
++    const u32 row_length = IMG_W * (depth == 24U ? 3U : 2U);
+     u32 crc = 0xFFFFFFFFU;
+     u32 got = 0;
+     u32 row;
+@@ -380,22 +397,29 @@
+     /* Stopwatch starts as the FPGA tells the ESP32 to send the image. */
+     stopwatch_init();
+     u32 t_start = stopwatch_now();
+-    MBWB_ESPSPI_setUserStatus(STATUS_READY | STATUS_IMAGE);
++    MBWB_ESPSPI_setUserStatus(STATUS_READY | STATUS_IMAGE | STATUS_RGB888);
+ 
+     for (row = 0; row < IMG_H; row++) {
+-        if (!read_exact(row_bytes, IMG_ROW_BYTES, &got)) {
++        if (!read_exact(row_bytes, row_length, &got)) {
+             ok = false;
+             break;
+         }
+-        crc = crc_update(crc, row_bytes, IMG_ROW_BYTES);
++        crc = crc_update(crc, row_bytes, row_length);
+         for (u32 x = 0; x < IMG_W; x++) {
+-            row_px[x] = (u16)((row_bytes[2U * x] << 8) | row_bytes[2U * x + 1U]);
++            if (depth == 24U) {
++                /* Convert only the LCD copy; CRC and CNN retain raw RGB888. */
++                const u8 *rgb = &row_bytes[3U * x];
++                row_px[x] = (u16)(((u32)(rgb[0] >> 3) << 11) |
++                                 ((u32)(rgb[1] >> 2) << 5) | (rgb[2] >> 3));
++            } else {
++                row_px[x] = (u16)((row_bytes[2U * x] << 8) | row_bytes[2U * x + 1U]);
++            }
+         }
+         if (lcd_ok) MBWB_LCD_writePixels(row_px, IMG_W);
+-        downscale_row(row);
+-    }
+-
+-    MBWB_ESPSPI_setUserStatus(STATUS_READY);
++        downscale_row(row, depth);
++    }
++
++    MBWB_ESPSPI_setUserStatus(STATUS_READY | STATUS_RGB888);
+     u32 t_rx = stopwatch_now();
+ 
+     if (!ok) {
+@@ -533,14 +557,22 @@
+     MBWB_ESPSPI_clearErrors(MBWB_ESPSPI_ERR_ALL);
+     MBWB_ESPSPI_setAttentionAuto(true);         /* polled mode: no link interrupt */
+     stopwatch_init();
+-    MBWB_ESPSPI_setUserStatus(STATUS_READY);
++    MBWB_ESPSPI_setUserStatus(STATUS_READY | STATUS_RGB888);
+     reply("FPGA image app ready\r\n");
+     xil_printf("ESP32 link  ready - type /img all in the ESP32 serial monitor\r\n");
+ 
+     for (;;) {
+         if (MBWB_ESPSPI_getMailbox(&mailbox)) {
+             if (MBOX_CMD(mailbox) == MBOX_IMAGE) {
+-                receive_image((mailbox >> 16) & 0xFFU, (mailbox >> 8) & 0xFFU);
++                /* The formerly reserved low mailbox byte selects pixel depth.
++                 * Old senders leave it zero; unsupported values start no RX. */
++                u32 depth = mailbox & 0xFFU;
++                if (depth == 0U) depth = 16U; /* original sender */
++                if (depth != 16U && depth != 24U) {
++                    reply("IMAGE error unsupported depth\r\n");
++                    continue;
++                }
++                receive_image((mailbox >> 16) & 0xFFU, (mailbox >> 8) & 0xFFU, depth);
+                 continue;
+             }
+             xil_printf("[mailbox] 0x%08x ignored\r\n", (unsigned)mailbox);

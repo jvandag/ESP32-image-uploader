@@ -1,0 +1,15 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# Flash addresses and sizes below are hexadecimal, for an 8 MB device.
+# The first 0x9000 bytes leave room for bootloader/partition-table reservations.
+# NVS stores system configuration such as Wi-Fi's nonvolatile settings.
+nvs,      data, nvs,     0x9000,   0x5000,
+# OTA metadata selects the bootable application slot; it is not website content.
+otadata,  data, ota,     0xe000,   0x2000,
+# Two 0x200000-byte (2 MiB) application slots. The current scripts flash by USB;
+# reserving a second slot does not itself implement an over-the-air updater.
+app0,     app,  ota_0,   0x10000,  0x200000,
+app1,     app,  ota_1,   0x210000, 0x200000,
+# "spiffs" is the partition label/subtype used for filesystem discovery, even
+# though board_build.filesystem selects LittleFS for the actual contents.
+# Ends at 0x800000 (8 MiB). Contains web assets, not uploaded photographs.
+spiffs,   data, spiffs,  0x410000, 0x3F0000,

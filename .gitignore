@@ -3,6 +3,9 @@
 ##
 ## Get latest from https://github.com/github/gitignore/blob/main/VisualStudio.gitignore
 
+.pio
+.vscode
+
 # User-specific files
 *.rsuser
 *.suo
@@ -424,3 +427,14 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# Local reference checkouts and build outputs
+.reference-*/
+.pio/
+web/node_modules/
+web/.npm-cache/
+web/test-results/
+web/playwright-report/
+test/.build/
+data/
+include/secrets.h

@@ -1,0 +1,210 @@
+/**
+ * ESP32 application entry point and HTTP-to-SPI bridge.
+ *
+ * The browser does the expensive work: decode, crop, resize, and color packing.
+ * This firmware receives an already packed 320x320 pixel array, checks its
+ * metadata/length, and passes those bytes unchanged to SpiLink. LittleFS holds
+ * only the static website; a submitted photograph exists only in RAM.
+ *
+ * WebServer handles one request synchronously. Upload callbacks, the final
+ * route handler, and idle SPI polling therefore share state without threads or
+ * locks. Introducing an asynchronous web server would require revisiting that
+ * assumption and giving each request its own upload buffer/state.
+ */
+#include <Arduino.h>
+#include <ESPmDNS.h>
+#include <LittleFS.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include "esp_heap_caps.h"
+#include "SpiLink.h"
+
+// A private, Git-ignored header can override Wi-Fi defaults. The example header
+// provides a working access-point configuration for a clean checkout.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#include "secrets.example.h"
+#endif
+
+// HTTP uses port 80 on either the joined network or the ESP32's own access point.
+WebServer server(80);
+SpiLink fpgaLink;
+// Keep failures visible through HTTP rather than formatting flash or hanging at
+// startup if the filesystem or SPI initialization fails.
+bool filesystemReady = false, spiReady = false;
+// One bounded pixel allocation belongs to the current multipart request.
+// expectedBytes excludes HTTP boundaries and file headers: it is raw pixels.
+uint8_t* uploadPixels = nullptr;
+size_t uploadBytes = 0, expectedBytes = 0;
+// Animal IDs follow the receiver: bird=0, cat=1, dog=2, horse=3.
+int uploadDepth = 0, uploadAnimal = 0;
+// started distinguishes the first file from an invalid second file in a POST;
+// complete becomes true only after the final file chunk has the exact length.
+bool uploadComplete = false, uploadStarted = false;
+String uploadError;
+
+// Release ownership and reset request bookkeeping. free(nullptr) is allowed,
+// making this safe on success, allocation failure, and aborted uploads alike.
+// Metadata/error text is left available for the caller's response when needed.
+void releaseUpload() {
+  free(uploadPixels);
+  uploadPixels = nullptr;
+  uploadBytes = expectedBytes = 0;
+  uploadStarted = uploadComplete = false;
+}
+
+// Record the first-stage failure and stop storing incoming bytes. WebServer may
+// still deliver callbacks for the rest of the multipart body; they are ignored
+// once this buffer is null. No pixels are sent to SPI in this callback.
+void failUpload(const char* error) {
+  uploadError = error;
+  free(uploadPixels);
+  uploadPixels = nullptr;
+}
+
+// Buffer in PSRAM where available; never write uploaded photos to flash.
+// WebServer calls this repeatedly with START, WRITE, END, or ABORTED events.
+// Query parameters are parsed before START, so the exact buffer size is known
+// before any file bytes arrive. The only accepted form file field is "image".
+void receiveUpload() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    // A second file would otherwise overwrite metadata for the first one.
+    if (uploadStarted) { failUpload("Send exactly one image file."); return; }
+    releaseUpload();
+    uploadStarted = true;
+    uploadError = "";
+    const String depth = server.arg("depth"), animal = server.arg("animal");
+    // Compare full strings before toInt(): permissive numeric parsing alone
+    // could turn an invalid value such as "16junk" into a seemingly valid 16.
+    if ((depth != "16" && depth != "24") ||
+        (animal != "0" && animal != "1" && animal != "2" && animal != "3") || upload.name != "image") {
+      failUpload("Expected depth=16 or 24, animal=0..3, and an image file field."); return;
+    }
+    uploadDepth = depth.toInt(); uploadAnimal = animal.toInt();
+    expectedBytes = 320 * 320 * (uploadDepth / 8);
+    // Each pixel occupies 2 bytes (RGB565) or 3 bytes (RGB888). Prefer external
+    // PSRAM to keep internal memory available for Wi-Fi and DMA. A sufficiently
+    // large internal-heap allocation remains usable if PSRAM is unavailable.
+    uploadPixels = static_cast<uint8_t*>(heap_caps_malloc(expectedBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!uploadPixels) uploadPixels = static_cast<uint8_t*>(heap_caps_malloc(expectedBytes, MALLOC_CAP_8BIT));
+    if (!uploadPixels) failUpload("Insufficient memory. Enable PSRAM or select 16-bit color.");
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    // currentSize is this chunk's size, not the total received so far. Check
+    // remaining capacity before memcpy to prevent writing beyond the buffer.
+    if (!uploadPixels || uploadError.length()) return;
+    if (upload.currentSize > expectedBytes - uploadBytes) { failUpload("Image exceeds the expected 320x320 raw pixel size."); return; }
+    memcpy(uploadPixels + uploadBytes, upload.buf, upload.currentSize);
+    uploadBytes += upload.currentSize;
+  } else if (upload.status == UPLOAD_FILE_END) {
+    // A normal end-of-file event is not proof of completeness: the payload
+    // must match exactly 204800 or 307200 bytes for the declared color depth.
+    uploadComplete = uploadPixels && uploadBytes == expectedBytes && !uploadError.length();
+    if (!uploadComplete && !uploadError.length()) failUpload("Incomplete image. Expected exactly 320x320 raw pixels.");
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    // A disconnected phone must not leave a large allocation behind.
+    failUpload("Upload aborted.");
+    releaseUpload();
+  }
+}
+
+// Centralize the JSON error shape used by the browser's onload handler.
+void respondError(int code, const String& error) {
+  // Fixed application messages only, containing no user-supplied text.
+  server.send(code, "application/json", "{\"ok\":false,\"error\":\"" + error + "\"}");
+}
+
+// Invoked after WebServer finishes parsing the POST body. Keeping SPI here,
+// after validation, prevents an interrupted HTTP request from starting a
+// partially filled FPGA image. This route blocks until receipt or timeout.
+void finishUpload() {
+  if (!uploadComplete || uploadError.length()) {
+    respondError(400, uploadError.length() ? uploadError : String("Send one complete image file."));
+    releaseUpload(); uploadError = ""; return;
+  }
+  if (!spiReady) { respondError(503, "SPI initialization failed."); releaseUpload(); return; }
+  // Both upload formats pass through unchanged; image work stays in the browser.
+  const size_t spiBytes = expectedBytes;
+  String error;
+  // sendImage verifies capability, performs FIFO-controlled transmission, and
+  // compares the FPGA's receipt CRC/count. A successful HTTP upload alone is
+  // insufficient for ok=true. The browser waits through this second stage.
+  const bool ok = fpgaLink.sendImage(uploadPixels, uploadDepth, uploadAnimal, error);
+  releaseUpload();
+  // 400 = malformed upload, 503 = unavailable local SPI initialization, and
+  // 502 = the downstream FPGA operation failed. Only verified delivery is 200.
+  if (ok) server.send(200, "application/json", String("{\"ok\":true,\"spiBytes\":") + spiBytes + ",\"spiDepth\":" + uploadDepth + ",\"crcVerified\":true}");
+  else respondError(502, error);
+}
+
+// Prefer a configured infrastructure network. An empty SSID or a connection
+// failure starts a self-contained AP, so no router/internet is needed to use it.
+void connectNetwork() {
+  WiFi.setHostname(secrets::HOSTNAME);
+  if (strlen(secrets::WIFI_SSID)) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(secrets::WIFI_SSID, secrets::WIFI_PASSWORD);
+    const uint32_t start = millis();
+    // Unsigned subtraction remains valid across millis() wraparound for this
+    // short interval. Bound connection time rather than waiting indefinitely.
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) delay(250);
+    if (WiFi.status() == WL_CONNECTED) {
+      MDNS.begin(secrets::HOSTNAME);
+      // mDNS is a convenience; the serial log always includes the actual IP.
+      Serial.printf("Open http://%s or http://%s.local\n", WiFi.localIP().toString().c_str(), secrets::HOSTNAME);
+      return;
+    }
+  }
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(secrets::AP_SSID, secrets::AP_PASSWORD);
+  Serial.printf("Join %s, then open http://%s\n", secrets::AP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
+// Arduino runs setup once after reset, then repeatedly calls loop below.
+void setup() {
+  Serial.begin(115200);
+  filesystemReady = LittleFS.begin(false);
+  // false above forbids automatic formatting if mounting fails. The remedy is
+  // to upload the website filesystem image, not erase it silently at runtime.
+  spiReady = fpgaLink.begin();
+  Serial.printf("PSRAM: %u bytes; SPI initialized: %s\n", ESP.getPsramSize(), spiReady ? "yes" : "no");
+  connectNetwork();
+  // The small status endpoint lets the web UI show reachability without an
+  // upload. fpgaReady requires a valid SPI reply and an idle READY status.
+  server.on("/api/status", HTTP_GET, [] {
+    const bool ready = spiReady && fpgaLink.ready();
+    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24]}");
+  });
+  server.on("/api/image", HTTP_POST, finishUpload, receiveUpload);
+  // WebServer's final-handler/upload-callback overload connects the two stages:
+  // receiveUpload stores each file chunk; finishUpload forwards a complete file.
+  server.on("/", HTTP_GET, [] {
+    if (!filesystemReady) { server.send(503, "text/plain", "LittleFS unavailable. Build the web app, then upload the filesystem."); return; }
+    File index = LittleFS.open("/index.html", "r");
+    if (!index) { server.send(503, "text/plain", "Web app missing. Run npm run build in web, then pio run -t uploadfs."); return; }
+    server.streamFile(index, "text/html");
+    // Stream from flash without reading the entire page into a RAM String.
+    index.close();
+  });
+  // Vite hashes asset filenames when content changes, making long-lived caching
+  // safe for /assets/. The root HTML must still be refreshed after deployment.
+  if (filesystemReady) server.serveStatic("/assets/", LittleFS, "/assets/", "max-age=31536000, immutable");
+  server.onNotFound([] { server.send(404, "text/plain", "Not found"); });
+  server.begin();
+}
+
+void loop() {
+  // Services HTTP clients and runs all upload/route callbacks on this thread.
+  server.handleClient();
+  // WebServer parses the whole request synchronously. Any buffer left here
+  // belongs to a malformed/abandoned request whose final handler did not run.
+  if (uploadStarted) { releaseUpload(); uploadError = ""; }
+  static uint32_t lastPoll = 0;
+  // The ESP32 is the SPI master: even FPGA replies require us to supply clocks.
+  // Drain late CLASS messages here after the IMAGE receipt/HTTP response has
+  // finished. ATTN wiring is unnecessary because this polls every 50 ms.
+  if (spiReady && millis() - lastPoll > 50) { fpgaLink.drain(); lastPoll = millis(); }
+  delay(1);
+  // Yield time to Wi-Fi/FreeRTOS between otherwise fast idle loop iterations.
+}

@@ -1,0 +1,19 @@
+<!doctype html>
+<!-- Vite's HTML entry point. The ESP32 serves the built copy from LittleFS;
+     during development Vite serves this source and resolves its module import. -->
+<html lang="en">
+  <head>
+    <!-- UTF-8 supports UI punctuation and the viewport keeps mobile controls
+         measured in device CSS pixels instead of a desktop-sized page. -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101922" />
+    <!-- Theme color controls browser chrome; description/title describe the
+         page independently of the ESP32 API. Svelte also sets the title. -->
+    <meta name="description" content="Crop an animal photo and send it to your ESP32." />
+    <title>Animal Image Uploader</title>
+  </head>
+  <!-- Vite rewrites the module below to a hashed production asset on build.
+       #app must match the mounting target used in src/main.js. -->
+  <body><div id="app"></div><script type="module" src="/src/main.js"></script></body>
+</html>

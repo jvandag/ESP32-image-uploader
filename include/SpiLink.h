@@ -1,0 +1,66 @@
+#pragma once
+// One SPI master talks to the upstream wb_esp_spi peripheral. The public API
+// hides headers/FIFO bookkeeping from the HTTP layer; it never decodes images.
+#include <Arduino.h>
+#include "driver/spi_master.h"
+
+// Feather ESP32 V2 pins; GPIO6-11 are flash pins on classic ESP32.
+// #ifndef makes each default overridable through PlatformIO -D build flags.
+// These GPIO numbers deliberately differ from the reference ESP32-S3 pinout.
+#ifndef FPGA_PIN_CS
+#define FPGA_PIN_CS 33
+#endif
+#ifndef FPGA_PIN_MOSI
+#define FPGA_PIN_MOSI 19
+#endif
+#ifndef FPGA_PIN_SCLK
+#define FPGA_PIN_SCLK 5
+#endif
+#ifndef FPGA_PIN_MISO
+#define FPGA_PIN_MISO 21
+#endif
+#ifndef FPGA_SPI_HZ
+#define FPGA_SPI_HZ 10000000
+#endif
+
+class SpiLink {
+ public:
+  // Call once at boot. Allocates reusable DMA buffers and configures SPI2.
+  // A true result means the local driver is initialized, not that an FPGA replied.
+  bool begin();
+  // Poll the peer and report READY with no active IMAGE receive in progress.
+  bool ready();
+  // pixels must point to a full 320x320 raw frame for the supplied depth (16/24).
+  // The caller owns it and must keep it alive until this blocking call returns.
+  // animal is the expected class ID, not a classification inferred here.
+  // true means a matching IMAGE index/count/CRC was received; otherwise error
+  // describes the failure, and some bytes may already have reached the FPGA.
+  bool sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error);
+  // Supply clocks to pending replies and log text, including late CNN results.
+  void drain();
+ private:
+  // One complete CS-low header+payload transaction. command bits are WRITE=1,
+  // READ=2, MAILBOX=4; zero is a header-only status poll. Updates cached status.
+  bool exchange(uint8_t command, uint32_t mailbox = 0, const uint8_t* data = nullptr, size_t size = 0);
+  // Poll until only the selected mask bits match value or the deadline expires.
+  bool waitUser(uint16_t mask, uint16_t value, uint32_t timeout);
+  // Read bounded portions of the peer TX FIFO; assemble lines across reads.
+  bool readReplies();
+  // Driver-owned device handle and our reusable 8+4096-byte transfer buffers.
+  // They live for the firmware's lifetime; this class is intended as a singleton.
+  spi_device_handle_t device_ = nullptr;
+  uint8_t* tx_ = nullptr;
+  uint8_t* rx_ = nullptr;
+  // free_ is a conservative RX capacity after our most recent WRITE; available_
+  // is peer reply data not yet read; user_ contains application status/capability.
+  uint16_t free_ = 0, available_ = 0, user_ = 0;
+  // Eight-bit IDs wrap naturally and distinguish a receipt from stale output.
+  uint8_t nextIndex_ = 0, activeIndex_ = 0;
+  uint32_t expectedCrc_ = 0;
+  size_t expectedBytes_ = 0;
+  // Receiving a receipt and verifying it are separate: a bad CRC still counts
+  // as a received reply, but sendImage must return false for that transfer.
+  bool receipt_ = false, receiptValid_ = false;
+  String line_;
+  // line_ persists between polls and is capped while parsing to bound RAM use.
+};
