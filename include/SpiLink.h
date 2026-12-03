@@ -19,6 +19,14 @@
 #ifndef FPGA_PIN_MISO
 #define FPGA_PIN_MISO 21
 #endif
+// Quad SPI data lines IO2 (WP) and IO3 (HD) to the FPGA's ESP_IO2/ESP_IO3
+// (wb_esp_spi v2.0). -1 (default) = single-line only, as before.
+#ifndef FPGA_PIN_IO2
+#define FPGA_PIN_IO2 -1
+#endif
+#ifndef FPGA_PIN_IO3
+#define FPGA_PIN_IO3 -1
+#endif
 #ifndef FPGA_SPI_HZ
 #define FPGA_SPI_HZ 10000000
 #endif
@@ -38,18 +46,33 @@ class SpiLink {
   bool sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error);
   // Supply clocks to pending replies and log text, including late CNN results.
   void drain();
+  // Quad data lines configured (the FPGA decides per image whether to use them).
+  bool quadCapable() const { return quad_ != nullptr; }
  private:
   // One complete CS-low header+payload transaction. command bits are WRITE=1,
   // READ=2, MAILBOX=4; zero is a header-only status poll. Updates cached status.
   bool exchange(uint8_t command, uint32_t mailbox = 0, const uint8_t* data = nullptr, size_t size = 0);
+  // Check a received 8-byte header and update free_/available_/user_.
+  bool parseHeader(const uint8_t* rx, uint8_t command, size_t size);
+  // Stream the pixel payload: overlapped copy + transfer, single-line or quad.
+  bool sendPixels(const uint8_t* pixels, size_t total, bool quad, String& error);
   // Poll until only the selected mask bits match value or the deadline expires.
   bool waitUser(uint16_t mask, uint16_t value, uint32_t timeout);
   // Read bounded portions of the peer TX FIFO; assemble lines across reads.
   bool readReplies();
-  // Driver-owned device handle and our reusable 8+4096-byte transfer buffers.
+  // Chip select: by the SPI peripheral (single-line build), or by software
+  // when a second (quad) device shares the bus and the CS pin.
+  void csLow();
+  void csHigh();
+  // Driver-owned device handles and our reusable 8+4096-byte transfer buffers.
   // They live for the firmware's lifetime; this class is intended as a singleton.
-  spi_device_handle_t device_ = nullptr;
-  uint8_t* tx_ = nullptr;
+  spi_device_handle_t device_ = nullptr;   // full duplex: polls, reads, mailbox, WRITEs
+  spi_device_handle_t quad_ = nullptr;     // half duplex: quad writes (0x81 + payload)
+  bool manualCs_ = false;
+  uint8_t* tx_ = nullptr;                  // exchange(): polls, reads, mailbox
+  // Image payload double buffer. Separate from tx_, which every status poll
+  // overwrites: a poll between two chunks must not touch the prepared one.
+  uint8_t* img_[2] = {nullptr, nullptr};
   uint8_t* rx_ = nullptr;
   // free_ is a conservative RX capacity after our most recent WRITE; available_
   // is peer reply data not yet read; user_ contains application status/capability.

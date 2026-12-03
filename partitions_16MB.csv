@@ -1,0 +1,10 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# ESP32-S3 N16R8 layout (16 MB flash) for env:esp32s3_n16r8 in platformio.ini.
+# Same structure as partitions.csv (the Feather's 8 MB table), scaled up.
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+# Two 0x400000-byte (4 MiB) application slots.
+app0,     app,  ota_0,   0x10000,  0x400000,
+app1,     app,  ota_1,   0x410000, 0x400000,
+# LittleFS website storage; ends at 0x1000000 (16 MiB).
+spiffs,   data, spiffs,  0x810000, 0x7F0000,

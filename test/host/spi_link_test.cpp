@@ -13,6 +13,7 @@ FakeSerial Serial;
 // since successful SPI chunks can otherwise loop without calling delay().
 static uint32_t fakeTime;
 uint32_t millis() { return fakeTime; }
+uint32_t micros() { return fakeTime * 1000; }
 void delay(uint32_t ms) { fakeTime += ms; }
 void yield() { ++fakeTime; }
 
@@ -57,9 +58,10 @@ esp_err_t spi_bus_add_device(int, const spi_device_interface_config_t* config, s
   // Use any non-null test handle: the fake transmit function uses global peer.
   return ESP_OK;
 }
-esp_err_t spi_device_transmit(spi_device_handle_t, spi_transaction_t* transaction) {
+esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transaction_t* transaction) {
   // This function is the hardware boundary: production code supplies its real
   // serialized TX buffer; we populate the RX buffer as the FPGA would.
+  assert(device == &peer);
   ++peer.transactions;
   auto tx = static_cast<const uint8_t*>(transaction->tx_buffer);
   auto rx = static_cast<uint8_t*>(transaction->rx_buffer);
@@ -115,9 +117,19 @@ esp_err_t spi_device_transmit(spi_device_handle_t, spi_transaction_t* transactio
   }
   return ESP_OK;
 }
-esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transaction_t* transaction) {
-  // Interrupt vs polling driver paths share identical wire behavior in tests.
-  return spi_device_transmit(device, transaction);
+static spi_transaction_t* pendingTransfer;
+
+esp_err_t spi_device_polling_start(spi_device_handle_t device, spi_transaction_t* transaction, uint32_t timeout) {
+  assert(device == &peer && !pendingTransfer && timeout == portMAX_DELAY);
+  pendingTransfer = transaction;
+  return ESP_OK;
+}
+
+esp_err_t spi_device_polling_end(spi_device_handle_t device, uint32_t timeout) {
+  assert(pendingTransfer && timeout == portMAX_DELAY);
+  auto transaction = pendingTransfer;
+  pendingTransfer = nullptr;
+  return spi_device_polling_transmit(device, transaction);
 }
 
 static void reset(bool extended = true) {
@@ -125,13 +137,14 @@ static void reset(bool extended = true) {
   // instance. Its image index keeps incrementing, exercising receipt indexing.
   peer = {};
   peer.rgb888 = extended;
-  peer.user = extended ? 9 : 1;
+  peer.user = extended ? (9 | 0x0010) : 1;
   fakeTime = 0;
 }
 
 int main() {
   SpiLink link;
   assert(link.begin());
+  assert(!link.quadCapable());
   for (const bool extended : {false, true}) {
     // Matrix: old/new receiver x 16/24-bit payload. The one unsupported pair
     // must fail BEFORE sending a mailbox or any pixels to the old receiver.
@@ -169,9 +182,9 @@ int main() {
   // A disconnected/misaligned peer is rejected before its payload is touched.
   assert(!link.sendImage(pixels.data(), 24, 3, error) && peer.received.empty());
   reset(); peer.stalled = true;
-  // With no FIFO draining, only its initial 4096 bytes can be accepted. The
-  // sender must poll/yield until its deadline rather than overrun the FIFO.
+  // After the first 4080-byte chunk, only 16 bytes remain free. This is
+  // below the sender's minimum chunk size, so it must wait until timeout.
   assert(!link.sendImage(pixels.data(), 24, 3, error) && error.contains("timed out"));
-  assert(peer.received.size() == 4096);
+  assert(peer.received.size() == 4080 && peer.free == 16);
   std::cout << "SPI tests passed: RGB565/RGB888, legacy compatibility, FIFO flow control, CRC mismatch, missing receipt, bad sync, stalled receiver.\n";
 }

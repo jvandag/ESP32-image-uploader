@@ -1,14 +1,29 @@
 #include "SpiLink.h"
 // Implementation of the original eight-byte SPI transport plus the RGB888
-// IMAGE mailbox extension. All calls originate on the Arduino main thread.
+// IMAGE mailbox extension and quad writes (wb_esp_spi v2.0). All calls
+// originate on the Arduino main thread.
 #include <algorithm>
 #include <cstring>
+#include "driver/gpio.h"
 #include "esp_heap_caps.h"
 
 namespace {
 // Keep implementation-only constants/helpers local to this translation unit.
 // The hardware's RX FIFO is 4096 bytes; its separate TX reply FIFO is 1024.
 constexpr size_t kHeader = 8, kPayload = 4096;
+// Largest image payload per transaction. One DMA descriptor holds at most 4095
+// bytes and a single-line WRITE also carries the 8-byte header, so 4080 keeps
+// every transfer in one descriptor (and a multiple of 4).
+constexpr size_t kChunk = 4080;
+// Do not start a write smaller than this (unless it is the last one): poll
+// again instead, so per-transaction overhead stays small.
+constexpr size_t kMinChunk = 512;
+// Quad write command (CMD.QUAD | CMD.WRITE) and the FPGA's "quad welcome"
+// user-status bit (set by the FPGA app while SW6 is down).
+constexpr uint8_t kCmdQuadWrite = 0x81;
+constexpr uint16_t kStatusQuad = 0x0010;
+constexpr bool kQuadPins = (FPGA_PIN_IO2 >= 0) && (FPGA_PIN_IO3 >= 0);
+
 // Ethernet / zlib CRC-32, matching the reference receiver.
 // Start with all ones, process least-significant bits using reflected polynomial
 // 0xEDB88320, then invert. This checksum is over PIXEL BYTES only, not headers.
@@ -25,38 +40,93 @@ uint32_t crc32(const uint8_t* data, size_t size) {
 }
 }
 
+void SpiLink::csLow() {
+  if (manualCs_) gpio_set_level(static_cast<gpio_num_t>(FPGA_PIN_CS), 0);
+}
+
+void SpiLink::csHigh() {
+  if (manualCs_) gpio_set_level(static_cast<gpio_num_t>(FPGA_PIN_CS), 1);
+}
+
 bool SpiLink::begin() {
   // DMA needs suitable internal memory, not the external PSRAM containing the
-  // whole uploaded frame. Each chunk is copied into tx_ before transmission.
+  // whole uploaded frame. Each chunk is copied into a DMA buffer before
+  // transmission; two image buffers let the next copy overlap the transfer.
+  // They are separate from tx_, which status polls rewrite between chunks.
   tx_ = static_cast<uint8_t*>(heap_caps_malloc(kHeader + kPayload, MALLOC_CAP_DMA));
   rx_ = static_cast<uint8_t*>(heap_caps_malloc(kHeader + kPayload, MALLOC_CAP_DMA));
-  if (!tx_ || !rx_) return false;
+  for (auto& b : img_) b = static_cast<uint8_t*>(heap_caps_malloc(kHeader + kPayload, MALLOC_CAP_DMA));
+  if (!tx_ || !rx_ || !img_[0] || !img_[1]) return false;
   spi_bus_config_t bus = {};
   bus.mosi_io_num = FPGA_PIN_MOSI;
   bus.miso_io_num = FPGA_PIN_MISO;
   bus.sclk_io_num = FPGA_PIN_SCLK;
-  bus.quadwp_io_num = bus.quadhd_io_num = -1;
-  // Disable quad-SPI-only pins: this is ordinary full-duplex SPI, not QSPI.
+  // WP/HD are quad data lines IO2/IO3 when configured; otherwise unused.
+  bus.quadwp_io_num = FPGA_PIN_IO2;
+  bus.quadhd_io_num = FPGA_PIN_IO3;
+  bus.flags = kQuadPins ? SPICOMMON_BUSFLAG_QUAD : 0;
   bus.max_transfer_sz = kHeader + kPayload;
   if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
+
+  // Two devices (full duplex + half-duplex quad) share CS, which the SPI
+  // peripheral cannot route to two device slots, so CS is driven by software
+  // then. The FPGA needs CS# high for >= 30 ns between transactions; a GPIO
+  // write pair takes far longer.
+  manualCs_ = kQuadPins;
+  if (manualCs_) {
+    gpio_reset_pin(static_cast<gpio_num_t>(FPGA_PIN_CS));
+    gpio_set_direction(static_cast<gpio_num_t>(FPGA_PIN_CS), GPIO_MODE_OUTPUT);
+    gpio_set_level(static_cast<gpio_num_t>(FPGA_PIN_CS), 1);
+  }
+
   spi_device_interface_config_t config = {};
   config.mode = 0;
   // Mode 0: clock idles low and the receiver samples on rising edges. Leaving
   // the bit-order flags zero selects the default MSB-first transfer order.
   config.clock_speed_hz = FPGA_SPI_HZ;
-  config.spics_io_num = FPGA_PIN_CS;
-  config.cs_ena_posttrans = 2;
-  // Hardware keeps CS asserted for two extra clock periods after the payload.
+  config.spics_io_num = manualCs_ ? -1 : FPGA_PIN_CS;
+  config.cs_ena_posttrans = manualCs_ ? 0 : 2;
+  // Hardware CS stays asserted for two extra clock periods after the payload.
   // The reference FPGA requires a gap between complete transactions as well.
   config.queue_size = 1;
-  return spi_bus_add_device(SPI2_HOST, &config, &device_) == ESP_OK;
+  if (spi_bus_add_device(SPI2_HOST, &config, &device_) != ESP_OK) return false;
+
+  if (kQuadPins) {
+    // Quad write: 8-bit command 0x81 on MOSI, then the payload on all four
+    // lines (half duplex QIO, high nibble first, IO3 = bit 7).
+    spi_device_interface_config_t qconfig = config;
+    qconfig.flags = SPI_DEVICE_HALFDUPLEX;
+    qconfig.command_bits = 8;
+    if (spi_bus_add_device(SPI2_HOST, &qconfig, &quad_) != ESP_OK) quad_ = nullptr;
+  }
+  Serial.printf("[spi] %d Hz, %s, CS GPIO%d MOSI %d SCLK %d MISO %d IO2 %d IO3 %d\n", FPGA_SPI_HZ,
+                quad_ ? "quad writes available" : "single-line", FPGA_PIN_CS, FPGA_PIN_MOSI,
+                FPGA_PIN_SCLK, FPGA_PIN_MISO, FPGA_PIN_IO2, FPGA_PIN_IO3);
+  return true;
+}
+
+bool SpiLink::parseHeader(const uint8_t* rx, uint8_t command, size_t size) {
+  // Reject bad sync, incompatible protocol version, and sticky RX overrun.
+  if (rx[0] != 0xA5 || (rx[1] >> 4) != 1 || (rx[1] & 4)) return false;
+  const uint16_t reportedFree = (rx[2] << 8) | rx[3];
+  if (reportedFree > kPayload || ((rx[4] << 8) | rx[5]) > 1024) return false;
+  // Impossible FIFO sizes usually indicate a corrupt/misaligned header. For a
+  // WRITE, the header must also confirm space for the payload already clocked.
+  if ((command & 1) && reportedFree < size) return false;
+  // Free space was captured BEFORE the payload; subtract bytes just sent.
+  // The CPU may have freed more space during the transfer, so this is a safe
+  // lower bound. Reusing reportedFree directly could overrun the next WRITE.
+  free_ = static_cast<uint16_t>(reportedFree - ((command & 1) ? size : 0));
+  available_ = (rx[4] << 8) | rx[5];
+  user_ = (rx[6] << 8) | rx[7];
+  return true;
 }
 
 bool SpiLink::exchange(uint8_t command, uint32_t mailbox, const uint8_t* data, size_t size) {
   if (!device_ || size > kPayload) return false;
   memset(tx_, 0, kHeader + size);
   // MOSI header: command, three reserved zero bytes, then a big-endian mailbox.
-  // READs clock zero filler on MOSI; WRITEs append the supplied raw pixel bytes.
+  // READs clock zero filler on MOSI; WRITEs append the supplied raw bytes.
   tx_[0] = command;
   for (int i = 0; i < 4; ++i) tx_[4 + i] = static_cast<uint8_t>(mailbox >> (24 - 8 * i));
   if (data && size) memcpy(tx_ + kHeader, data, size);
@@ -65,24 +135,12 @@ bool SpiLink::exchange(uint8_t command, uint32_t mailbox, const uint8_t* data, s
   // ESP-IDF measures transaction length in BITS, although all our sizes are bytes.
   transaction.tx_buffer = tx_;
   transaction.rx_buffer = rx_;
-  const esp_err_t result = (size == 0) ? spi_device_polling_transmit(device_, &transaction)
-                                             : spi_device_transmit(device_, &transaction);
-  // Header-only polling avoids interrupt overhead; larger transfers use the
-  // normal blocking driver path. Both exchange MOSI and MISO simultaneously.
-  // Reject bad sync, incompatible protocol version, and sticky RX overrun.
-  if (result != ESP_OK || rx_[0] != 0xA5 || (rx_[1] >> 4) != 1 || (rx_[1] & 4)) return false;
-  const uint16_t reportedFree = (rx_[2] << 8) | rx_[3];
-  if (reportedFree > kPayload || ((rx_[4] << 8) | rx_[5]) > 1024) return false;
-  // Impossible FIFO sizes usually indicate a corrupt/misaligned header. For a
-  // WRITE, the header must also confirm space for the payload already clocked.
-  if ((command & 1) && reportedFree < size) return false;
-  // Free space was captured BEFORE the payload; subtract bytes just sent.
-  // The CPU may have freed more space during the transfer, so this is a safe
-  // lower bound. Reusing reportedFree directly could overrun the next WRITE.
-  free_ = static_cast<uint16_t>(reportedFree - ((command & 1) ? size : 0));
-  available_ = (rx_[4] << 8) | rx_[5];
-  user_ = (rx_[6] << 8) | rx_[7];
-  return true;
+  // Polling (busy-wait) transfers: these are short, and an interrupt round
+  // trip costs more than the transfer itself.
+  csLow();
+  const esp_err_t result = spi_device_polling_transmit(device_, &transaction);
+  csHigh();
+  return result == ESP_OK && parseHeader(rx_, command, size);
 }
 
 // USER bit 0 is READY; bit 2 is active image reception. This is a snapshot,
@@ -138,6 +196,87 @@ bool SpiLink::readReplies() {
 // explicit error if the peer is still unavailable when it actually matters.
 void SpiLink::drain() { if (exchange(0)) readReplies(); }
 
+// Stream `total` pixel bytes. Flow control comes from the FPGA's RX_FREE:
+// single-line WRITEs return it in their own header (minus what they carried),
+// quad writes have no header, so a status poll refreshes it when it runs low.
+// The next chunk is copied from PSRAM into the other DMA buffer while the
+// current one is on the wire, so the link only pauses for the (short) poll.
+bool SpiLink::sendPixels(const uint8_t* pixels, size_t total, bool quad, String& error) {
+  const size_t off = quad ? 0 : kHeader;      // payload offset in the buffers
+  uint8_t* cur = img_[0];
+  uint8_t* nxt = img_[1];
+  size_t sent = 0, ready = std::min(kChunk, total);
+  uint32_t writes = 0, polls = 0;
+  memcpy(cur + off, pixels, ready);
+  const uint32_t start = millis();
+  const uint32_t t0 = micros();
+
+  while (sent < total) {
+    // Bound total payload time, not merely time since the most recent progress.
+    if (millis() - start > 30000) { error = "SPI transfer timed out; the FPGA may need to be reset."; return false; }
+    const size_t left = total - sent;
+    if (free_ < std::min(kMinChunk, left)) {
+      // Not enough room known: ask. A tight poll (a few microseconds each);
+      // the FPGA empties its FIFO much faster than a millisecond sleep.
+      if (!exchange(0)) { error = "SPI link lost during transfer."; return false; }
+      ++polls;
+      if (free_ < std::min(kMinChunk, left)) {
+        if ((polls & 0xFF) == 0) yield();
+        continue;
+      }
+    }
+    const size_t chunk = std::min<size_t>({static_cast<size_t>(free_), ready, left});
+
+    spi_transaction_t t = {};
+    spi_device_handle_t dev;
+    if (quad) {
+      dev = quad_;
+      t.flags = SPI_TRANS_MODE_QIO;     // command on MOSI, payload on 4 lines
+      t.cmd = kCmdQuadWrite;
+      t.length = chunk * 8;
+      t.tx_buffer = cur;
+    } else {
+      dev = device_;
+      memset(cur, 0, kHeader);
+      cur[0] = 1;                       // WRITE
+      t.length = (kHeader + chunk) * 8;
+      t.tx_buffer = cur;
+      t.rx_buffer = rx_;
+    }
+    csLow();
+    if (spi_device_polling_start(dev, &t, portMAX_DELAY) != ESP_OK) {
+      csHigh();
+      error = "SPI write failed to start.";
+      return false;
+    }
+    // While it transmits: copy the next chunk into the other buffer.
+    const size_t next = std::min(kChunk, left - chunk);
+    if (next) memcpy(nxt + off, pixels + sent + chunk, next);
+    const esp_err_t result = spi_device_polling_end(dev, portMAX_DELAY);
+    csHigh();
+    ++writes;
+    if (result != ESP_OK) { error = "SPI write failed. Check wiring or reset the FPGA."; return false; }
+    if (quad) {
+      free_ = static_cast<uint16_t>(free_ - chunk);
+    } else if (!parseHeader(rx_, 1, chunk)) {
+      error = "SPI write failed. Check wiring or reset the FPGA.";
+      return false;
+    }
+    sent += chunk;
+    // Bytes of `cur` past `chunk` were not sent; `nxt` starts right after the
+    // sent ones, so it becomes the current buffer.
+    std::swap(cur, nxt);
+    ready = next;
+    if ((writes & 0x0F) == 0) yield();
+  }
+  const uint32_t us = micros() - t0;
+  Serial.printf("[spi] %u bytes in %.1f ms (%.1f Mbit/s), %s, %u writes, %u polls\n",
+                static_cast<unsigned>(total), us / 1000.0, us ? total * 8.0 / us : 0.0,
+                quad ? "quad" : "single-line", static_cast<unsigned>(writes),
+                static_cast<unsigned>(polls));
+  return true;
+}
+
 bool SpiLink::sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error) {
   if (depth != 16 && depth != 24) { error = "Unsupported image depth."; return false; }
   if (!waitUser(5, 1, 15000)) { error = "FPGA not ready. Check wiring and run the FPGA image application."; return false; }
@@ -165,25 +304,11 @@ bool SpiLink::sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, St
     // wait for IMAGE before clocking the first pixel payload.
     error = "FPGA did not accept the IMAGE mailbox request."; return false;
   }
-  const uint32_t start = millis();
-  size_t sent = 0;
-  while (sent < expectedBytes_) {
-    // Bound total payload time, not merely time since the most recent progress.
-    if (millis() - start > 30000) { error = "SPI transfer timed out; the FPGA may need to be reset."; return false; }
-    const size_t chunk = std::min(std::min<size_t>(free_, kPayload), expectedBytes_ - sent);
-    // All three bounds matter: peer FIFO space, our DMA buffer, bytes remaining.
-    if (chunk) {
-      if (!exchange(1, 0, pixels + sent, chunk)) { error = "SPI write failed. Check wiring or reset the FPGA."; return false; }
-      sent += chunk;
-    } else {
-      // An empty-space poll refreshes free_. Do not send a WRITE with zero
-      // capacity or blindly keep transmitting while the FPGA is blocked.
-      if (!exchange(0)) { error = "SPI link lost during transfer."; return false; }
-      delay(1);
-    }
-    yield();
-    // Cooperate with the scheduler/watchdog while many SPI chunks are sent.
-  }
+  // The FPGA offers quad (user-status bit 0x0010) when its app allows it; use
+  // it only if this board has the IO2/IO3 wires configured.
+  const bool quad = quad_ && (user_ & kStatusQuad);
+  if (!sendPixels(pixels, expectedBytes_, quad, error)) return false;
+
   const uint32_t replyStart = millis();
   // Clock the reverse channel until IMAGE arrives. A completed local WRITE
   // only proves transmission; matching count/CRC proves the peer received it.

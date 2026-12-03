@@ -158,7 +158,11 @@ void connectNetwork() {
   }
   WiFi.mode(WIFI_AP);
   WiFi.softAP(secrets::AP_SSID, secrets::AP_PASSWORD);
-  Serial.printf("Join %s, then open http://%s\n", secrets::AP_SSID, WiFi.softAPIP().toString().c_str());
+  // Advertise the hostname on the AP too. Not every client resolves .local
+  // names on an AP without internet, so the IP stays the reliable address.
+  MDNS.begin(secrets::HOSTNAME);
+  Serial.printf("Join %s, then open http://%s or http://%s.local\n", secrets::AP_SSID,
+                WiFi.softAPIP().toString().c_str(), secrets::HOSTNAME);
 }
 
 // Arduino runs setup once after reset, then repeatedly calls loop below.

@@ -2,7 +2,14 @@
 
 A Svelte 5 / Vite web app hosted directly on an ESP32 using LittleFS. Choose an animal photo, crop a square, select 16-bit RGB565 or 24-bit RGB888, and submit it to an external FPGA CPU over SPI. No ESP32 display, WebSockets, cloud service, or image decoder on the ESP32 is required.
 
-The configured board is the **Adafruit Feather ESP32 V2**, matching the initial local PlatformIO project. It has 8 MB flash and PSRAM. The reference FPGA project's ESP32-S3 uses different pins; do not copy its GPIO10–13 mapping onto a classic ESP32.
+Two boards are configured in `platformio.ini`:
+
+| Environment | Board | Flash / PSRAM | Partitions | SPI pins (CS, MOSI, SCLK, MISO) |
+| --- | --- | --- | --- | --- |
+| `adafruit_feather_esp32_v2` (**default**) | Adafruit Feather ESP32 V2 | 8 MB / 2 MB | `partitions.csv` | 33, 19, 5, 21 |
+| `esp32s3_n16r8` | ESP32-S3-WROOM-1 N16R8, the FPGA project's board | 16 MB / 8 MB octal | `partitions_16MB.csv` | 10, 11, 12, 13 |
+
+`default_envs` keeps a plain `pio run` / **Upload** on the Feather. Select the S3 explicitly, either with `-e esp32s3_n16r8` (or `--environment esp32s3_n16r8` for the scripts), or in VS Code with the status-bar environment picker or the `esp32s3_n16r8` sidebar tasks. Don't copy the S3's GPIO10–13 mapping onto a classic ESP32, where GPIO6–11 are flash pins.
 
 ## Image flow
 
@@ -34,6 +41,20 @@ bash scripts/deploy-esp32.sh --port COM5
 ```
 
 Replace `COM5` with the ESP32's port (for example `/dev/ttyUSB0` on Linux or `/dev/cu.usbserial-...` on macOS) and close any serial monitor first. Both scripts work regardless of the terminal's current directory when invoked by their full paths. They install the locked website dependencies by default; add `--skip-install` for faster rebuilds when dependencies have not changed. The deployment script finds PlatformIO on PATH or in the VS Code extension's usual user installation on Windows, macOS, or Linux. You can override it with `--platformio "/path/to/platformio"`, and choose a PlatformIO environment with `--environment`. It builds both images before flashing and stops on any failure.
+
+For the ESP32-S3 N16R8, add the environment:
+
+```bash
+bash scripts/deploy-esp32.sh --environment esp32s3_n16r8 --port COM5
+```
+
+From **PowerShell** on Windows, run the script through Git Bash. Plain `bash` may be the WSL launcher, which can't see Windows' Node.js or PlatformIO:
+
+```powershell
+& "C:\Program Files\Git\bin\bash.exe" scripts/deploy-esp32.sh --environment esp32s3_n16r8 --port COM5
+```
+
+The manual commands below also work in PowerShell: use `npm.cmd`, and `pio` or `$env:USERPROFILE\.platformio\penv\Scripts\pio.exe`, with `-e esp32s3_n16r8` added to each `pio run`.
 
 The equivalent manual commands are:
 
@@ -68,9 +89,27 @@ Defaults for the **Feather ESP32 V2 → Nexys A7 Pmod JB**:
 
 Power each board through its own USB connection and share ground. Do not connect Pmod VCC to the ESP32. The ATTN wire is optional and unused: this firmware polls the status header and drains replies every 50 ms while idle.
 
-Pins and clock can be overridden using `-DFPGA_PIN_CS=...`, `-DFPGA_PIN_MOSI=...`, `-DFPGA_PIN_SCLK=...`, `-DFPGA_PIN_MISO=...`, and `-DFPGA_SPI_HZ=...` in PlatformIO `build_flags`. Defaults are SPI mode 0, MSB first, 10 MHz. Keep the reference FPGA link at or below 20 MHz. For the reference ESP32-S3, select the correct S3 board/flash/PSRAM configuration and use CS=10, MOSI=11, SCLK=12, MISO=13.
+For the **ESP32-S3 N16R8** (`esp32s3_n16r8` environment), the wiring is the FPGA project's existing Pmod JB wiring:
+
+| Signal | ESP32-S3 GPIO | Pmod JB |
+| --- | --- | --- |
+| CS# | 10 | JB4 |
+| MOSI | 11 | JB10 |
+| SCLK | 12 | JB3 |
+| MISO | 13 | JB9 |
+| IO2 (quad, WP) | 14 | JB8 |
+| IO3 (quad, HD) | 21 (9 preferred) | JB2 |
+| GND | GND | JB5 or JB11 |
+
+IO2/IO3 are only needed for quad writes (FPGA `wb_esp_spi` v2.0). GPIO9 is the S3's IO_MUX pin for HD. On GPIO21, which is the current wiring, ESP-IDF routes the whole SPI bus through the GPIO matrix. That works at 20 MHz but has a slower MISO input path. After moving the wire, set `-DFPGA_PIN_IO3=9`. Removing both IO lines from `platformio.ini` builds a single-line-only firmware.
+
+Either USB port can flash the S3. The native USB port (Espressif VID 303A) sometimes needs BOOT + RST to enter download mode. The serial log (`Serial`, including the `[spi]` lines) comes out on the COM/UART port (CH343).
+
+Pins and clock can be overridden using `-DFPGA_PIN_CS=...`, `-DFPGA_PIN_MOSI=...`, `-DFPGA_PIN_SCLK=...`, `-DFPGA_PIN_MISO=...`, `-DFPGA_PIN_IO2=...`, `-DFPGA_PIN_IO3=...` and `-DFPGA_SPI_HZ=...` in PlatformIO `build_flags`; the `esp32s3_n16r8` environment does exactly that (20 MHz, quad pins set). Defaults are SPI mode 0, MSB first, 10 MHz, no quad pins. Keep the FPGA link at or below 20 MHz (the receiver allows 25 MHz).
 
 ## Required FPGA update for 24-bit images
+
+> **Status in the FPGA project:** this change is already merged into `sw/apps/test_mbwb_esp_image_freertos.c` on the `ddr2_integration` branch (2026-11-28). It was merged by hand, because that branch's receive loop had changed since `91f328b` and the patch no longer applies cleanly. With that branch, just rebuild the Vitis app `ddr2_test`; there's nothing to apply. The instructions below are for checkouts of the older `integration` branch.
 
 The original FPGA receiver accepts **only 320×320 RGB565**. This repository includes [fpga/receiver-rgb888.patch](fpga/receiver-rgb888.patch), extending its MicroBlaze application to accept RGB565 and RGB888 while preserving the existing SPI transport and legacy 16-bit sender. No RTL/bitstream change is needed for the extension.
 
@@ -102,7 +141,9 @@ Each full-duplex SPI transaction retains the upstream eight-byte header:
 
 The IMAGE mailbox is `0x02IILLDD`: `II` is a wrapping image index, `LL` is the expected class (bird=0, cat=1, dog=2, horse=3), and `DD` selects the pixel depth. The sender uses `DD=0` for original-compatible RGB565 and `DD=24` (decimal, `0x18`) for RGB888. The patched receiver also accepts explicit `DD=16` (`0x10`).
 
-USER bit `0x0001` is READY, `0x0004` means ready for IMAGE pixel data, and the new capability bit `0x0008` advertises RGB888 support. The ESP32 waits for the IMAGE bit after sending the mailbox. It respects RX_FREE and never writes more than 4,096 payload bytes per transaction. Since header values are captured before the transaction's payload, bytes just sent are subtracted from the cached free-space count.
+USER bit `0x0001` is READY, `0x0004` means ready for IMAGE pixel data, the capability bit `0x0008` advertises RGB888 support, and `0x0010` invites quad writes (the FPGA app sets it while SW6 is down). The ESP32 waits for the IMAGE bit after sending the mailbox. It respects RX_FREE and never writes more than 4,080 payload bytes per transaction (one DMA descriptor including the header). Since header values are captured before the transaction's payload, bytes just sent are subtracted from the cached free-space count.
+
+**Image payload.** `SpiLink::sendPixels` streams the image in chunks. While one chunk is on the wire (polled transfer, no interrupt), the next is copied from PSRAM into a second DMA buffer. Those two buffers are separate from the status-poll buffer: when they were shared, every poll between chunks zeroed 8 bytes of a prepared quad chunk. A status poll runs only when the known free space drops below 512 bytes, and it never sleeps. The old loop's `delay(1)` and per-chunk copy had cut the link to 11 Mbit/s once the FPGA emptied its FIFO faster than the link filled it. With quad pins configured and the `0x0010` bit set, each chunk is a **quad write**: command `0x81` on MOSI, then the payload on MOSI/MISO/IO2/IO3 (high nibble first, IO3 = bit 7), half duplex, with no header. The FPGA releases MISO for it. Quad and single-line use two SPI devices on one bus, so CS (GPIO10) is driven by software. Measured on the FPGA: 66.6 Mbit/s quad (24.6 ms per RGB565 image), 19.3 Mbit/s single-line (84.9 ms). The serial log prints `[spi] <bytes> in <ms> (<Mbit/s>), quad|single-line, <writes> writes, <polls> polls` per image.
 
 Both pixel formats are row-major, top-left first. RGB565 is high byte first; RGB888 is R, G, B with no alpha, padding, or file header. The receiver replies `IMAGE <index> <bytes> bytes crc32=<hex>`, followed by its existing `CLASS ...` output. Stalled transfers and missing receipts produce HTTP errors, and CRC mismatches never report success. Reset the FPGA after a failed partial SPI transfer if it does not recover.
 
@@ -152,4 +193,4 @@ pio run -t buildfs
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-spi.ps1
 ```
 
-The browser tests use installed Microsoft Edge and exercise desktop and mobile layouts with a mocked HTTP endpoint. The native SPI tests require Visual Studio C++ Build Tools and compile the production SPI implementation against a fake FPGA peer: both depths, unchanged payloads, legacy compatibility, FIFO backpressure, CRC mismatch, missing reply, bad sync, and receiver stalls. These checks do not replace physical ESP32/FPGA testing. The receiver patch was checked against the upstream source; a Vitis build and end-to-end hardware verification are still required.
+The browser tests use installed Microsoft Edge and exercise desktop and mobile layouts with a mocked HTTP endpoint. The native SPI tests require Visual Studio C++ Build Tools and compile the production SPI implementation against a fake FPGA peer. They exercise the Feather configuration with both depths, legacy receivers, quad-capability fallback, unchanged payloads, FIFO backpressure, CRC mismatch, missing replies, bad sync, and receiver stalls. The receiver patch was checked against the upstream source; a Vitis build and end-to-end hardware verification are still required.

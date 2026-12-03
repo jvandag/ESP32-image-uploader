@@ -22,10 +22,14 @@ class String {
   std::string text_;
 };
 // Suppress serial output in the fake peer tests; IMAGE parsing is still real.
-struct FakeSerial { void println(const String&) {} };
+struct FakeSerial {
+  void println(const String&) {}
+  void printf(const char*, ...) {}
+};
 extern FakeSerial Serial;
 // Defined in spi_link_test.cpp as a deterministic clock. No test waits for
 // real seconds to exercise timeout paths; delay/yield advance fakeTime instead.
 uint32_t millis();
+uint32_t micros();
 void delay(uint32_t milliseconds);
 void yield();
