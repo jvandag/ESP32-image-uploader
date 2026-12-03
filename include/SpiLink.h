@@ -31,6 +31,9 @@
 #define FPGA_SPI_HZ 10000000
 #endif
 
+// Bound the compressed allocation on both sides of the link.
+constexpr size_t kMaxJpegBytes = 320 * 320 * 3;
+
 class SpiLink {
  public:
   // Call once at boot. Allocates reusable DMA buffers and configures SPI2.
@@ -44,6 +47,10 @@ class SpiLink {
   // true means a matching IMAGE index/count/CRC was received; otherwise error
   // describes the failure, and some bytes may already have reached the FPGA.
   bool sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error);
+  bool sendImage(const uint8_t* data, size_t size, uint8_t depth, uint8_t animal,
+                 String& error, uint32_t& payloadUs);
+  bool sendJpeg(const uint8_t* data, size_t size, uint8_t animal, String& error,
+                uint32_t& payloadUs);
   // Supply clocks to pending replies and log text, including late CNN results.
   void drain();
   // Quad data lines configured (the FPGA decides per image whether to use them).
@@ -54,8 +61,11 @@ class SpiLink {
   bool exchange(uint8_t command, uint32_t mailbox = 0, const uint8_t* data = nullptr, size_t size = 0);
   // Check a received 8-byte header and update free_/available_/user_.
   bool parseHeader(const uint8_t* rx, uint8_t command, size_t size);
-  // Stream the pixel payload: overlapped copy + transfer, single-line or quad.
-  bool sendPixels(const uint8_t* pixels, size_t total, bool quad, String& error);
+  bool sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t animal,
+                 bool jpeg, String& error, uint32_t& payloadUs);
+  // Stream the frame payload with overlapped copying and SPI transfer.
+  bool sendPayload(const uint8_t* data, size_t total, bool quad, String& error,
+                   uint32_t& payloadUs);
   // Poll until only the selected mask bits match value or the deadline expires.
   bool waitUser(uint16_t mask, uint16_t value, uint32_t timeout);
   // Read bounded portions of the peer TX FIFO; assemble lines across reads.
@@ -83,7 +93,7 @@ class SpiLink {
   size_t expectedBytes_ = 0;
   // Receiving a receipt and verifying it are separate: a bad CRC still counts
   // as a received reply, but sendImage must return false for that transfer.
-  bool receipt_ = false, receiptValid_ = false;
+  bool receipt_ = false, receiptValid_ = false, jpegRejected_ = false;
   String line_;
   // line_ persists between polls and is capped while parsing to bound RAM use.
 };

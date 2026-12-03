@@ -11,6 +11,14 @@ Two boards are configured in `platformio.ini`:
 
 `default_envs` keeps a plain `pio run` / **Upload** on the Feather. Select the S3 explicitly, either with `-e esp32s3_n16r8` (or `--environment esp32s3_n16r8` for the scripts), or in VS Code with the status-bar environment picker or the `esp32s3_n16r8` sidebar tasks. Don't copy the S3's GPIO10–13 mapping onto a classic ESP32, where GPIO6–11 are flash pins.
 
+## JPEG uploads
+
+After confirming the crop, enable **JPEG compression** and select a quality from 1% to 100%. The default is 95%. The browser uses a locally bundled MozJPEG WebAssembly encoder to produce a 320 x 320, 8-bit baseline sequential JPEG with 4:2:0 chroma subsampling and standard quality scaling. The ESP32 requires a receiver advertising JPEG support (`USER & 0x0020`), such as the final project's updated `ddr2_test` MicroBlaze app.
+
+JPEG uses `POST /api/image?format=jpeg&bytes=<count>&animal=<id>` with the compressed file in the usual multipart `image` field. The ESP32 sends mailbox `0x03IILL00`, then two big-endian 32-bit values (JPEG byte count, CRC-32), then the JPEG bytes. Only compressed bytes contribute to the JPEG CRC and receipt count. The FPGA reports a normal `IMAGE` receipt after validation and decode, or `JPEG ERROR <index>` on rejection. Both raw formats retain their existing API and SPI framing.
+
+The page shows browser-to-FPGA elapsed time and SPI payload time after a successful receipt. At 115200 baud, the ESP32's `[upload]` log reports HTTP file receive time, SPI payload time, SPI delivery through the FPGA reply, and total time from HTTP file receive start through the reply. SPI delivery includes readiness, verification and, for JPEG, FPGA-side decode and resize. The original `[spi]` line reports payload throughput.
+
 ## Image flow
 
 1. Choose a JPEG, PNG, WebP, AVIF, or BMP that the browser can decode. Both source dimensions must be at least 320 pixels; the starting ratio is unrestricted. Input is capped at 30 MiB and 40 megapixels. HEIC is not supported.

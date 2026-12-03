@@ -24,7 +24,8 @@ static struct Peer {
   uint16_t user = 9, free = 4096;
   // mailbox records the most recent announcement; expected is inferred from
   // its depth selector rather than from the sender's memory buffer.
-  uint32_t mailbox = 0;
+  uint32_t mailbox = 0, jpegCrc = 0;
+  bool jpegHeader = false, rejectJpeg = false;
   size_t expected = 0, transactions = 0;
   std::vector<uint8_t> received;
   // Accumulate pixel bytes for exact equality checks and queue return text.
@@ -80,9 +81,11 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
     // Decode the network-order mailbox and enter active-image mode. Legacy
     // selector zero and decimal selector 24 imply different complete lengths.
     peer.mailbox = (uint32_t(tx[4]) << 24) | (uint32_t(tx[5]) << 16) | (uint32_t(tx[6]) << 8) | tx[7];
-    assert((peer.mailbox >> 24) == 2);
-    assert(tx[7] == 0 || tx[7] == 24);
-    peer.expected = 320 * 320 * (tx[7] == 24 ? 3 : 2);
+    const unsigned mode = peer.mailbox >> 24;
+    assert(mode == 2 || (mode == 3 && (peer.user & 0x20)));
+    assert(tx[7] == 0 || (mode == 2 && tx[7] == 24));
+    if (mode == 2) peer.expected = 320 * 320 * (tx[7] == 24 ? 3 : 2);
+    else peer.jpegHeader = true;
     peer.user |= 4;
   } else if (tx[0] == 1) {
     // Accept payload only within the CURRENT hardware capacity. The assertion
@@ -90,11 +93,21 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
     const size_t n = bytes - 8;
     assert(n <= peer.free); // Catch stale header / FIFO overflow errors.
     peer.free -= static_cast<uint16_t>(n);
+    if (peer.jpegHeader) {
+      assert(n == 8);
+      peer.expected = (size_t(tx[8]) << 24) | (size_t(tx[9]) << 16) | (size_t(tx[10]) << 8) | tx[11];
+      peer.jpegCrc = (uint32_t(tx[12]) << 24) | (uint32_t(tx[13]) << 16) | (uint32_t(tx[14]) << 8) | tx[15];
+      peer.jpegHeader = false;
+      return ESP_OK;
+    }
     peer.received.insert(peer.received.end(), tx + 8, tx + bytes);
     assert(peer.received.size() <= peer.expected);
     if (peer.received.size() == peer.expected) {
       peer.user &= ~4;
-      if (!peer.noReply) {
+      if (peer.mailbox >> 24 == 3) assert(peer.jpegCrc == referenceCrc(peer.received));
+      if (peer.rejectJpeg) {
+        peer.reply = "JPEG ERROR " + std::to_string((peer.mailbox >> 16) & 255) + "\r\n";
+      } else if (!peer.noReply) {
         // Produce the same CRLF-delimited receipt/classification text as the
         // receiver. badCrc flips one checksum bit; noReply skips the reply.
         char reply[128];
@@ -186,5 +199,14 @@ int main() {
   // below the sender's minimum chunk size, so it must wait until timeout.
   assert(!link.sendImage(pixels.data(), 24, 3, error) && error.contains("timed out"));
   assert(peer.received.size() == 4080 && peer.free == 16);
-  std::cout << "SPI tests passed: RGB565/RGB888, legacy compatibility, FIFO flow control, CRC mismatch, missing receipt, bad sync, stalled receiver.\n";
+  uint32_t payloadUs = 0;
+  std::vector<uint8_t> jpeg(18317, 0x81); // Odd length exercises the final partial word.
+  reset();
+  assert(!link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs) && peer.mailbox == 0);
+  reset(); peer.user |= 0x20;
+  assert(link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs));
+  assert(peer.received == jpeg && (peer.mailbox >> 24) == 3 && ((peer.mailbox >> 8) & 255) == 2);
+  reset(); peer.user |= 0x20; peer.rejectJpeg = true;
+  assert(!link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs) && error.contains("rejected the JPEG"));
+  std::cout << "SPI tests passed: JPEG capability, metadata, verification and rejection; RGB565/RGB888, legacy compatibility, FIFO flow control, CRC mismatch, missing receipt, bad sync, stalled receiver.\n";
 }

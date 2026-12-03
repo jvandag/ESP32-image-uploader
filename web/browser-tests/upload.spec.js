@@ -20,7 +20,7 @@ async function upload(page, width, height, color = 'rgb(19, 37, 71)') {
 test.beforeEach(async ({ page }) => {
   // Intercept before navigation so the onMount status check never requires
   // physical hardware. Tests add their own upload responses where needed.
-  await page.route('**/api/status', route => route.fulfill({ json: { fpgaReady: true } }));
+  await page.route('**/api/status', route => route.fulfill({ json: { fpgaReady: true, jpegUpload: true } }));
   await page.goto('/');
 });
 
@@ -105,4 +105,64 @@ test('device failures do not show success and allow retry', async ({ page }) => 
   await expect(page.getByRole('alert')).toHaveText('No IMAGE receipt from FPGA.');
   await expect(page.locator('.success')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Submit image' })).toBeEnabled();
+});
+
+test('uploads baseline 4:2:0 JPEG with the selected quality and shows delivery timing', async ({ page }) => {
+  const payloads = [];
+  await page.route('**/api/image?**', async route => {
+    const request = route.request();
+    const body = request.postDataBuffer();
+    const begin = body.indexOf('\r\n\r\n') + 4;
+    const boundary = request.headers()['content-type'].split('boundary=')[1];
+    const end = body.indexOf(Buffer.from(`\r\n--${boundary}`), begin);
+    const bytes = body.subarray(begin, end);
+    const params = new URL(request.url()).searchParams;
+    expect(params.get('format')).toBe('jpeg');
+    expect(Number(params.get('bytes'))).toBe(bytes.length);
+    expect(body.subarray(0, begin).toString()).toContain('Content-Type: image/jpeg');
+    payloads.push(bytes);
+    await route.fulfill({ json: { ok: true, spiBytes: bytes.length, crcVerified: true, spiPayloadMs: 5.4 } });
+  });
+
+  await upload(page, 320, 320);
+  await page.getByRole('button', { name: 'Use this crop' }).click();
+  await page.getByRole('checkbox', { name: 'JPEG compression' }).check();
+  const quality = page.getByLabel('JPEG quality');
+  await expect(quality).toHaveValue('95');
+  for (const value of [95, 30]) {
+    await quality.fill(String(value));
+    await expect(page.locator('.caption')).toContainText(`JPEG at ${value}%`);
+    const sample = await page.locator('.output img').evaluate(async img => {
+      await img.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 320;
+      const context = canvas.getContext('2d');
+      context.drawImage(img, 0, 0);
+      return [...context.getImageData(160, 160, 1, 1).data].slice(0, 3);
+    });
+    for (const [channel, expected] of [19, 37, 71].entries()) {
+      expect(Math.abs(sample[channel] - expected)).toBeLessThan(15);
+    }
+    await page.getByRole('button', { name: 'Submit image' }).click();
+    await expect(page.locator('.success')).toContainText(/FPGA in [\d.]+ ms/);
+    await expect(page.locator('.success')).toContainText('SPI payload: 5.4 ms.');
+  }
+  const quantizers = [];
+  for (const bytes of payloads) {
+    expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xd8]);
+    expect([...bytes.subarray(-2)]).toEqual([0xff, 0xd9]);
+    const segments = new Map();
+    for (let offset = 2; offset + 4 <= bytes.length && bytes[offset + 1] !== 0xda;) {
+      expect(bytes[offset]).toBe(0xff);
+      const length = bytes.readUInt16BE(offset + 2);
+      segments.set(bytes[offset + 1], bytes.subarray(offset + 4, offset + 2 + length));
+      offset += 2 + length;
+    }
+    const frame = segments.get(0xc0);
+    expect(frame).toBeDefined();
+    expect([...frame.subarray(0, 6)]).toEqual([8, 1, 64, 1, 64, 3]);
+    expect([frame[7], frame[10], frame[13]]).toEqual([0x22, 0x11, 0x11]);
+    quantizers.push(segments.get(0xdb)[1]);
+  }
+  expect(quantizers[0]).toBeLessThan(quantizers[1]);
 });

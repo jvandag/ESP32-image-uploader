@@ -39,6 +39,8 @@ uint8_t* uploadPixels = nullptr;
 size_t uploadBytes = 0, expectedBytes = 0;
 // Animal IDs follow the receiver: bird=0, cat=1, dog=2, horse=3.
 int uploadDepth = 0, uploadAnimal = 0;
+bool uploadJpeg = false;
+uint32_t receiveStartedUs = 0, receivedUs = 0;
 // started distinguishes the first file from an invalid second file in a POST;
 // complete becomes true only after the final file chunk has the exact length.
 bool uploadComplete = false, uploadStarted = false;
@@ -74,16 +76,29 @@ void receiveUpload() {
     if (uploadStarted) { failUpload("Send exactly one image file."); return; }
     releaseUpload();
     uploadStarted = true;
+    receiveStartedUs = micros();
     uploadError = "";
     const String depth = server.arg("depth"), animal = server.arg("animal");
+    const String format = server.arg("format");
+    uploadJpeg = format == "jpeg";
     // Compare full strings before toInt(): permissive numeric parsing alone
     // could turn an invalid value such as "16junk" into a seemingly valid 16.
-    if ((depth != "16" && depth != "24") ||
+    if ((!uploadJpeg && (format.length() || (depth != "16" && depth != "24"))) ||
         (animal != "0" && animal != "1" && animal != "2" && animal != "3") || upload.name != "image") {
-      failUpload("Expected depth=16 or 24, animal=0..3, and an image file field."); return;
+      failUpload("Expected a JPEG or raw image with animal=0..3 and an image file field."); return;
     }
     uploadDepth = depth.toInt(); uploadAnimal = animal.toInt();
-    expectedBytes = 320 * 320 * (uploadDepth / 8);
+    if (uploadJpeg) {
+      const String length = server.arg("bytes");
+      const long bytes = length.toInt();
+      if (bytes < 4 || bytes > kMaxJpegBytes || length != String(bytes)) {
+        failUpload("Invalid JPEG byte count.");
+        return;
+      }
+      expectedBytes = bytes;
+    } else {
+      expectedBytes = 320 * 320 * (uploadDepth / 8);
+    }
     // Each pixel occupies 2 bytes (RGB565) or 3 bytes (RGB888). Prefer external
     // PSRAM to keep internal memory available for Wi-Fi and DMA. A sufficiently
     // large internal-heap allocation remains usable if PSRAM is unavailable.
@@ -94,14 +109,19 @@ void receiveUpload() {
     // currentSize is this chunk's size, not the total received so far. Check
     // remaining capacity before memcpy to prevent writing beyond the buffer.
     if (!uploadPixels || uploadError.length()) return;
-    if (upload.currentSize > expectedBytes - uploadBytes) { failUpload("Image exceeds the expected 320x320 raw pixel size."); return; }
+    if (upload.currentSize > expectedBytes - uploadBytes) { failUpload("Image exceeds the declared byte count."); return; }
     memcpy(uploadPixels + uploadBytes, upload.buf, upload.currentSize);
     uploadBytes += upload.currentSize;
   } else if (upload.status == UPLOAD_FILE_END) {
-    // A normal end-of-file event is not proof of completeness: the payload
-    // must match exactly 204800 or 307200 bytes for the declared color depth.
+    receivedUs = micros();
     uploadComplete = uploadPixels && uploadBytes == expectedBytes && !uploadError.length();
-    if (!uploadComplete && !uploadError.length()) failUpload("Incomplete image. Expected exactly 320x320 raw pixels.");
+    if (!uploadComplete && !uploadError.length()) failUpload("Incomplete image payload.");
+    if (uploadComplete && uploadJpeg &&
+        (uploadPixels[0] != 0xff || uploadPixels[1] != 0xd8 ||
+         uploadPixels[uploadBytes - 2] != 0xff || uploadPixels[uploadBytes - 1] != 0xd9)) {
+      uploadComplete = false;
+      failUpload("Invalid JPEG markers.");
+    }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
     // A disconnected phone must not leave a large allocation behind.
     failUpload("Upload aborted.");
@@ -130,11 +150,31 @@ void finishUpload() {
   // sendImage verifies capability, performs FIFO-controlled transmission, and
   // compares the FPGA's receipt CRC/count. A successful HTTP upload alone is
   // insufficient for ok=true. The browser waits through this second stage.
-  const bool ok = fpgaLink.sendImage(uploadPixels, uploadDepth, uploadAnimal, error);
+  const uint32_t spiStartUs = micros();
+  uint32_t payloadUs = 0;
+  const bool ok = uploadJpeg
+      ? fpgaLink.sendJpeg(uploadPixels, spiBytes, uploadAnimal, error, payloadUs)
+      : fpgaLink.sendImage(uploadPixels, spiBytes, uploadDepth, uploadAnimal, error, payloadUs);
+  const uint32_t finishedUs = micros();
+  const double rxMs = (receivedUs - receiveStartedUs) / 1000.0;
+  const double spiMs = (finishedUs - spiStartUs) / 1000.0;
+  const double payloadMs = payloadUs / 1000.0;
+  const double totalMs = (finishedUs - receiveStartedUs) / 1000.0;
+  Serial.printf("[upload] %s %u B %s, HTTP receive %.3f ms, SPI payload %.3f ms, "
+                "SPI delivery (through FPGA reply) %.3f ms, total %.3f ms\n",
+                uploadJpeg ? "JPEG" : uploadDepth == 16 ? "RGB565" : "RGB888",
+                static_cast<unsigned>(spiBytes), ok ? "verified" : "failed",
+                rxMs, payloadMs, spiMs, totalMs);
   releaseUpload();
   // 400 = malformed upload, 503 = unavailable local SPI initialization, and
   // 502 = the downstream FPGA operation failed. Only verified delivery is 200.
-  if (ok) server.send(200, "application/json", String("{\"ok\":true,\"spiBytes\":") + spiBytes + ",\"spiDepth\":" + uploadDepth + ",\"crcVerified\":true}");
+  if (ok) {
+    String response = String("{\"ok\":true,\"spiBytes\":") + spiBytes + ",\"crcVerified\":true";
+    if (!uploadJpeg) response += String(",\"spiDepth\":") + uploadDepth;
+    response += String(",\"httpReceiveMs\":") + String(rxMs, 3) + ",\"spiPayloadMs\":" + String(payloadMs, 3)
+                + ",\"spiDeliveryMs\":" + String(spiMs, 3) + ",\"espTotalMs\":" + String(totalMs, 3) + "}";
+    server.send(200, "application/json", response);
+  }
   else respondError(502, error);
 }
 
@@ -178,7 +218,7 @@ void setup() {
   // upload. fpgaReady requires a valid SPI reply and an idle READY status.
   server.on("/api/status", HTTP_GET, [] {
     const bool ready = spiReady && fpgaLink.ready();
-    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24]}");
+    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true}");
   });
   server.on("/api/image", HTTP_POST, finishUpload, receiveUpload);
   // WebServer's final-handler/upload-callback overload connects the two stages:
