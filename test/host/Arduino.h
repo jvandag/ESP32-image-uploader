@@ -17,6 +17,15 @@ class String {
   size_t length() const { return text_.length(); }
   const char* c_str() const { return text_.c_str(); }
   String& operator+=(char c) { text_ += c; return *this; }
+  bool endsWith(const char* suffix) const {
+    const std::string ending(suffix);
+    return text_.size() >= ending.size() &&
+           text_.compare(text_.size() - ending.size(), ending.size(), ending) == 0;
+  }
+  friend String operator+(String left, const String& right) {
+    left.text_ += right.text_;
+    return left;
+  }
   bool contains(const char* text) const { return text_.find(text) != std::string::npos; }
  private:
   std::string text_;

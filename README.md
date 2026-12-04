@@ -1,6 +1,6 @@
 # ESP32 animal image uploader
 
-A Svelte 5 / Vite web app hosted directly on an ESP32 using LittleFS. Choose an animal photo, crop a square, select 16-bit RGB565 or 24-bit RGB888, and submit it to an external FPGA CPU over SPI. No ESP32 display, WebSockets, cloud service, or image decoder on the ESP32 is required.
+A Svelte 5 / Vite web app hosted directly on an ESP32 using LittleFS. Choose an animal photo, crop a square, choose JPEG (compressed on the phone or computer, decoded by the FPGA in hardware), 16-bit RGB565 or 24-bit RGB888, and submit it to an external FPGA CPU over SPI. No ESP32 display, WebSockets, cloud service, or image decoder on the ESP32 is required.
 
 Two boards are configured in `platformio.ini`:
 
@@ -11,24 +11,23 @@ Two boards are configured in `platformio.ini`:
 
 `default_envs` keeps a plain `pio run` / **Upload** on the Feather. Select the S3 explicitly, either with `-e esp32s3_n16r8` (or `--environment esp32s3_n16r8` for the scripts), or in VS Code with the status-bar environment picker or the `esp32s3_n16r8` sidebar tasks. Don't copy the S3's GPIO10–13 mapping onto a classic ESP32, where GPIO6–11 are flash pins.
 
-## JPEG uploads
-
-After confirming the crop, enable **JPEG compression** and select a quality from 1% to 100%. The default is 95%. The browser uses a locally bundled MozJPEG WebAssembly encoder to produce a 320 x 320, 8-bit baseline sequential JPEG with 4:2:0 chroma subsampling and standard quality scaling. The ESP32 requires a receiver advertising JPEG support (`USER & 0x0020`), such as the final project's updated `ddr2_test` MicroBlaze app.
-
-JPEG uses `POST /api/image?format=jpeg&bytes=<count>&animal=<id>` with the compressed file in the usual multipart `image` field. The ESP32 sends mailbox `0x03IILL00`, then two big-endian 32-bit values (JPEG byte count, CRC-32), then the JPEG bytes. Only compressed bytes contribute to the JPEG CRC and receipt count. The FPGA reports a normal `IMAGE` receipt after validation and decode, or `JPEG ERROR <index>` on rejection. Both raw formats retain their existing API and SPI framing.
-
-The page shows browser-to-FPGA elapsed time and SPI payload time after a successful receipt. At 115200 baud, the ESP32's `[upload]` log reports HTTP file receive time, SPI payload time, SPI delivery through the FPGA reply, and total time from HTTP file receive start through the reply. SPI delivery includes readiness, verification and, for JPEG, FPGA-side decode and resize. The original `[spi]` line reports payload throughput.
-
 ## Image flow
 
 1. Choose a JPEG, PNG, WebP, AVIF, or BMP that the browser can decode. Both source dimensions must be at least 320 pixels; the starting ratio is unrestricted. Input is capped at 30 MiB and 40 megapixels. HEIC is not supported.
 2. Select bird, cat, dog, or horse as the expected class. This is a user-provided label, not browser-side animal detection. The FPGA performs classification.
 3. Adjust the square crop's size and horizontal/vertical position. The crop never selects less than 320×320 source pixels. Preview it, or return to adjust the crop.
-4. Use the two-position slider to choose 16 or 24 bits **per pixel**. The browser resizes the selected area to exactly 320×320 and converts the pixels before uploading. The preview shows the selected upload precision. Transparency is composited onto white.
-5. Submit sends one binary file in an HTTP multipart POST. RGB565 is 204,800 bytes; RGB888 is 307,200 bytes. These are raw pixels, not JPEG/PNG files or Base64. The ESP32 buffers the complete image in PSRAM (falling back to heap), validates its size, and forwards the bytes unchanged over SPI. Uploaded photos are never written to flash.
+4. Choose the upload format: **JPEG** (default, with a quality slider, default 95), **Raw 16-bit** (RGB565) or **Raw 24-bit** (RGB888). The browser resizes the selected area to exactly 320×320 and converts or compresses it before uploading; the preview shows exactly what is sent (for JPEG, the file itself as the browser decodes it). Transparency is composited onto white. The page keeps JPEG selected when the FPGA is busy or unavailable. Firmware without a JPEG capability field, such as the standalone CNN, starts on Raw 16-bit.
+   JPEG files come from the page's own encoder (`web/src/jpeg.js`), not `canvas.toBlob`: browsers choose the chroma subsampling themselves (4:4:4 at high quality in Chrome and Safari), while the FPGA decoder is built and verified for **baseline, YCbCr 4:2:0, no restart markers**, which this encoder always writes. A 320×320 photo at quality 95 is about 20–45 KB, against 200 KB for RGB565.
+5. Submit sends one binary file in an HTTP multipart POST to `/api/image?format=jpeg|raw16|raw24&size=<bytes>&animal=<0..3>` (plus `quality=` for JPEG, and `depth=` for raw formats so older firmware keeps working). RGB565 is 204,800 bytes; RGB888 is 307,200 bytes; a JPEG is a complete .jpg file. The ESP32 buffers the complete image in PSRAM (falling back to heap), validates its size (and for JPEG, that the header is baseline 320×320 4:2:0 without restart markers), and forwards the bytes unchanged over SPI. Uploaded photos are never written to flash.
 6. Success means the FPGA returned the expected byte count and matching CRC-32. Classification replies are printed to the ESP32 serial monitor; the web success message confirms delivery, not classification.
+7. Timing: the page lists how long this device took to compress/convert the image, to upload it to the ESP32 (measured in the browser), the ESP32's receive time, and the ESP32 → FPGA time up to the receipt with the SPI share. The serial monitor prints the same per image:
+   `[http] received 28033-byte JPEG (q95) from the browser in 38.6 ms (5.81 Mbit/s)` and
+   `[fpga] JPEG sent: 14.2 ms to the FPGA receipt (SPI 2.9 ms, quad, display pass 2.8 ms), ESP32 total 53.0 ms`.
 
 HTTP is sufficient for this request/response upload and works over the ESP32 access point or a shared Wi-Fi network. WebSockets would not inherently improve the image transfer rate; actual throughput depends on Wi-Fi and how quickly the FPGA drains its SPI FIFO.
+
+Direct HTTP POST is selected by default on firmware that supports it. Clear **Use direct HTTP POST** to compare against multipart. Older firmware uses multipart automatically. The browser sends the same prepared bytes and labels the transfer mode next to the upload time. The direct route is `POST /api/image/direct`. It takes the file as the body with `Content-Type: image/jpeg` for JPEG or `application/octet-stream` for raw pixels, and reads the format and label from `X-Image-Format` and `X-Image-Animal`. `X-Jpeg-Quality` is optional and used for logging. The firmware advertises this option through `directUpload` in `/api/status`.
+
 
 ## Build and flash
 
@@ -78,6 +77,8 @@ pio device monitor --port COM5 --baud 115200
 ```
 
 Replace `COM5` with your ESP32's port. If `pio` is not on PATH, use the deployment script's automatic lookup, the PlatformIO VS Code terminal, or its Upload / Upload Filesystem Image tasks. Flash both the firmware and filesystem initially; rebuild and re-upload the filesystem after web changes. `npm run build` replaces the generated `data/` directory. The 8 MB partition table provides two 2 MB firmware slots and a 3.9375 MB LittleFS partition; it must be changed for boards with less flash.
+
+The firmware requests 40 MHz (HT40) on 2.4 GHz in both router and hotspot mode. The peer and network conditions determine the actual channel width. The startup serial log reports whether the driver accepted the request.
 
 With no configuration, join Wi-Fi **ESP32-Animal-Uploader**, password **animal320**, and open **http://192.168.4.1**. The application and assets work without an internet connection.
 
@@ -147,13 +148,13 @@ Each full-duplex SPI transaction retains the upstream eight-byte header:
 | 6–7 | Mailbox bits 15–0 | USER, big-endian |
 | 8 onward | WRITE payload | READ payload |
 
-The IMAGE mailbox is `0x02IILLDD`: `II` is a wrapping image index, `LL` is the expected class (bird=0, cat=1, dog=2, horse=3), and `DD` selects the pixel depth. The sender uses `DD=0` for original-compatible RGB565 and `DD=24` (decimal, `0x18`) for RGB888. The patched receiver also accepts explicit `DD=16` (`0x10`).
+The IMAGE mailbox is `0x02IILLDD`: `II` is a wrapping image index, `LL` is the expected class (bird=0, cat=1, dog=2, horse=3), and `DD` selects the format. The sender uses `DD=0` for original-compatible RGB565, `DD=24` (decimal, `0x18`) for RGB888 and `DD=0x4A` (`'J'`) for JPEG. The patched receiver also accepts explicit `DD=16` (`0x10`).
 
-USER bit `0x0001` is READY, `0x0004` means ready for IMAGE pixel data, the capability bit `0x0008` advertises RGB888 support, and `0x0010` invites quad writes (the FPGA app sets it while SW6 is down). The ESP32 waits for the IMAGE bit after sending the mailbox. It respects RX_FREE and never writes more than 4,080 payload bytes per transaction (one DMA descriptor including the header). Since header values are captured before the transaction's payload, bytes just sent are subtracted from the cached free-space count.
+USER bit `0x0001` is READY, `0x0004` means ready for IMAGE pixel data, the capability bit `0x0008` advertises RGB888 support, `0x0010` invites quad writes (the FPGA app sets it while SW6 is down), and `0x0020` advertises the hardware JPEG decoder (wb_esp_spi v2.2). The ESP32 sends a JPEG only when `0x0020` is set. The ESP32 waits for the IMAGE bit after sending the mailbox. It respects RX_FREE and never writes more than 4,080 payload bytes per transaction (one DMA descriptor including the header). Since header values are captured before the transaction's payload, bytes just sent are subtracted from the cached free-space count.
 
 **Image payload.** `SpiLink::sendPixels` streams the image in chunks. While one chunk is on the wire (polled transfer, no interrupt), the next is copied from PSRAM into a second DMA buffer. Those two buffers are separate from the status-poll buffer: when they were shared, every poll between chunks zeroed 8 bytes of a prepared quad chunk. A status poll runs only when the known free space drops below 512 bytes, and it never sleeps. The old loop's `delay(1)` and per-chunk copy had cut the link to 11 Mbit/s once the FPGA emptied its FIFO faster than the link filled it. With quad pins configured and the `0x0010` bit set, each chunk is a **quad write**: command `0x81` on MOSI, then the payload on MOSI/MISO/IO2/IO3 (high nibble first, IO3 = bit 7), half duplex, with no header. The FPGA releases MISO for it. Quad and single-line use two SPI devices on one bus, so CS (GPIO10) is driven by software. Measured on the FPGA: 66.6 Mbit/s quad (24.6 ms per RGB565 image), 19.3 Mbit/s single-line (84.9 ms). The serial log prints `[spi] <bytes> in <ms> (<Mbit/s>), quad|single-line, <writes> writes, <polls> polls` per image.
 
-Both pixel formats are row-major, top-left first. RGB565 is high byte first; RGB888 is R, G, B with no alpha, padding, or file header. The receiver replies `IMAGE <index> <bytes> bytes crc32=<hex>`, followed by its existing `CLASS ...` output. Stalled transfers and missing receipts produce HTTP errors, and CRC mismatches never report success. Reset the FPGA after a failed partial SPI transfer if it does not recover.
+Both pixel formats are row-major, top-left first. RGB565 is high byte first; RGB888 is R, G, B with no alpha, padding, or file header. A JPEG is sent as the stream `"JPEG"` + the file length (u32, little endian) + the .jpg file + 0–3 zero bytes to a multiple of 4; the FPGA app reads the 8-byte header and hands the file to the hardware decoder, which feeds the CNN directly. The receiver replies `IMAGE <index> <bytes> bytes crc32=<hex>` (count and CRC-32 of the whole stream), followed by its existing `CLASS ...` output. A JPEG receipt may end in ` show`: the FPGA wants the same stream once more to put the decoded image on its LCD (the first pass goes only to the CNN, at full speed). It sets `0x0004` again when ready, the ESP32 resends, and the FPGA replies `SHOW <index> <bytes> bytes crc32=<hex>`. Stalled transfers and missing receipts produce HTTP errors, and CRC mismatches never report success. Reset the FPGA after a failed partial SPI transfer if it does not recover.
 
 ## What the linked test programs actually do
 
@@ -168,7 +169,8 @@ The Svelte/Vite + LittleFS structure follows [jvandag/ESP32-Web-App-Test](https:
 The source includes detailed comments explaining the implementation and its assumptions. A useful reading order is:
 
 1. `web/src/App.svelte`: UI state, asynchronous file loading, square-crop controls, preview preparation, HTTP upload, and status/error handling. Svelte `$state`, `$derived`, and `$effect` connect the controls to the processing functions.
-2. `web/src/image.js`: source-pixel crop geometry, canvas resizing, alpha composition, RGB565 packing, RGB888 packing, and reconstructing the selected precision for preview.
+2. `web/src/image.js`: source-pixel crop geometry, canvas resizing, alpha composition, RGB565 packing, RGB888 packing, JPEG preparation, and reconstructing the selected precision for preview.
+   `web/src/jpeg.js`: the baseline 4:2:0 JPEG encoder (color conversion, chroma averaging, DCT, IJG quality scaling, Annex K Huffman tables) and a header inspector.
 3. `src/main.cpp`: Arduino startup, Wi-Fi/AP selection, LittleFS asset serving, multipart upload events, bounded RAM ownership, and forwarding only complete frames.
 4. `include/SpiLink.h` and `src/SpiLink.cpp`: local SPI setup, the eight-byte header, conservative FIFO accounting, capability negotiation, mailbox announcement, payload chunks, and CRC-verified receipts.
 5. `scripts/build-website.sh` and `scripts/deploy-esp32.sh`: Bash argument parsing, dependency installation, PlatformIO discovery, build order, and uploading firmware plus website files. The deployment script currently defaults to `COM10`; `--port` overrides it.
@@ -201,4 +203,4 @@ pio run -t buildfs
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-spi.ps1
 ```
 
-The browser tests use installed Microsoft Edge and exercise desktop and mobile layouts with a mocked HTTP endpoint. The native SPI tests require Visual Studio C++ Build Tools and compile the production SPI implementation against a fake FPGA peer. They exercise the Feather configuration with both depths, legacy receivers, quad-capability fallback, unchanged payloads, FIFO backpressure, CRC mismatch, missing replies, bad sync, and receiver stalls. The receiver patch was checked against the upstream source; a Vitis build and end-to-end hardware verification are still required.
+The browser tests use installed Microsoft Edge and exercise desktop and mobile layouts with a mocked HTTP endpoint. The native SPI tests require Visual Studio C++ Build Tools and compile the production SPI implementation against a fake FPGA peer. The tests cover both raw depths, JPEG framing and display-pass receipts, legacy compatibility, FIFO backpressure, CRC mismatch, missing replies, bad sync, and receiver stalls. These checks do not replace physical ESP32/FPGA testing. The receiver patch was checked against the upstream source; a Vitis build and end-to-end hardware verification are still required.

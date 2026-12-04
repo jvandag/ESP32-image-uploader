@@ -1,16 +1,26 @@
 /**
  * Browser-side image processing, independent of Svelte and the device API.
- * Geometry is expressed in original source pixels; the crop and preview helpers
- * use canvas. The byte helpers remain usable in Node unit tests.
+ * Geometry is expressed in original source pixels; only prepareImage touches
+ * the DOM/canvas. The byte helpers remain usable in Node unit tests.
  *
  * A file's compression/bit depth is not its upload representation. Decoding
- * produces RGBA pixels; we explicitly repack them as RGB565 or RGB888 so the
- * ESP32 can forward them without a JPEG/PNG decoder or image-resize library.
+ * produces RGBA pixels; we explicitly repack them as RGB565 or RGB888, or
+ * re-encode them as a baseline 4:2:0 JPEG (jpeg.js) that the FPGA decodes in
+ * hardware. The ESP32 forwards the bytes without decoding or resizing them.
  */
+import { encodeJpeg } from './jpeg.js';
+
 // Keep this size synchronized with the ESP32 allocation and FPGA image receiver.
 export const OUTPUT_SIZE = 320;
 // This bounds the compressed input file, not the resulting raw upload size.
 export const MAX_FILE_BYTES = 30 * 1024 * 1024;
+// Upload formats: protocol values sent to the ESP32 as format=...
+export const FORMATS = {
+  jpeg: { label: 'JPEG', detail: 'baseline 4:2:0, decoded on the FPGA' },
+  raw16: { label: 'Raw 16-bit', detail: 'RGB565 · 200 KiB', depth: 16 },
+  raw24: { label: 'Raw 24-bit', detail: 'RGB888 · 300 KiB', depth: 24 },
+};
+export const DEFAULT_QUALITY = 95;
 
 // Each axis needs 320 source pixels. An area of 320*320 alone is insufficient:
 // a very wide but short photograph still cannot supply the required square.
@@ -97,10 +107,24 @@ export function previewPixels(bytes, depth) {
   return rgba;
 }
 
+// Data URL for a byte array, built in chunks (String.fromCharCode has an
+// argument-count limit, and a JPEG can be a few hundred KiB).
+function dataUrl(bytes, type) {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${type};base64,${btoa(text)}`;
+}
+
 /**
- * Draw the selected square into an opaque 320x320 browser canvas.
+ * Turn a decoded HTMLImageElement + square crop into the final payload/preview.
+ * This runs in the phone/computer browser, never on the ESP32. The caller keeps
+ * the returned bytes for Submit; the data URL is only for the local <img>.
+ * format is a FORMATS key; quality (1..100) applies to JPEG only.
+ * Returns { bytes, preview, encodeMs }: encodeMs is the time this device took
+ * to convert/compress the 320x320 pixels (not counting the resize).
  */
-export function cropCanvas(image, crop) {
+export function prepareImage(image, crop, format, quality = DEFAULT_QUALITY) {
+  if (!FORMATS[format]) throw new Error('Select JPEG, 16-bit, or 24-bit upload.');
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = OUTPUT_SIZE;
   const context = canvas.getContext('2d', { willReadFrequently: true });
@@ -115,14 +139,19 @@ export function cropCanvas(image, crop) {
   // The nine-argument overload maps the selected SOURCE square to the entire
   // 320x320 DESTINATION canvas. Larger crops are resized exactly once here.
   context.drawImage(image, crop.x, crop.y, crop.size, crop.size, 0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
-  return { canvas, context };
-}
-
-export function prepareImage(image, crop, depth) {
-  const { canvas, context } = cropCanvas(image, crop);
-  const bytes = encodePixels(context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE).data, depth);
+  const pixels = context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE).data;
+  const start = performance.now();
+  if (format === 'jpeg') {
+    // Compression happens here, on the phone or computer. The preview is the
+    // JPEG file itself, decoded by the browser, so artifacts are visible.
+    const bytes = encodeJpeg(pixels, OUTPUT_SIZE, OUTPUT_SIZE, quality);
+    return { bytes, preview: dataUrl(bytes, 'image/jpeg'), encodeMs: performance.now() - start };
+  }
+  const depth = FORMATS[format].depth;
+  const bytes = encodePixels(pixels, depth);
+  const encodeMs = performance.now() - start;
   // Replace the canvas contents with a reconstruction of the actual upload
   // precision. Only that display copy is encoded as PNG, not the wire payload.
   context.putImageData(new ImageData(previewPixels(bytes, depth), OUTPUT_SIZE, OUTPUT_SIZE), 0, 0);
-  return { bytes, preview: canvas.toDataURL('image/png') };
+  return { bytes, preview: canvas.toDataURL('image/png'), encodeMs };
 }

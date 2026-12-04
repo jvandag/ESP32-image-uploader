@@ -216,13 +216,13 @@ legend {
 /* Four equal columns show class choices. Selection is a Svelte-applied .chosen class;
    the underlying native radio group still provides exclusivity and keyboard navigation. */
 
-.animals {
+.animals,.choices {
   display: grid;
   grid-template-columns: repeat(4,1fr);
   gap: 8px;
 }
 
-.animals label {
+.animals label,.choices label {
   position: relative;
   text-align: center;
   padding: 10px 4px;
@@ -235,17 +235,17 @@ legend {
 /* Keep radio inputs functional while the enclosing labels supply their appearance.
    :focus-within exposes focus on whichever label contains the keyboard-focused radio. */
 
-.animals input {
+.animals input,.choices input {
   position: absolute;
   opacity: 0;
 }
 
-.animals label:focus-within {
+.animals label:focus-within,.choices label:focus-within {
   outline: 3px solid #8be3c9;
   outline-offset: 3px;
 }
 
-.animals .chosen {
+.animals .chosen,.choices .chosen {
   background: #213f3c;
   border-color: #8be3c9;
   color: #b4f9e4;
@@ -538,3 +538,34 @@ progress {
   }
 }
 
+
+/* Three upload formats share the class-choice look in three columns. */
+
+.choices {
+  grid-template-columns: repeat(3,1fr);
+  margin-bottom: 18px;
+}
+
+/* Timing report after a successful upload: label left, value right. */
+
+.timing {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 14px;
+  font-size: .875rem;
+  margin: 12px 0 0;
+  padding: 14px;
+  border-radius: 8px;
+  background: #1e303d;
+}
+
+.timing dt {
+  color: #b5c5d1;
+}
+
+.timing dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #e5f0f5;
+}

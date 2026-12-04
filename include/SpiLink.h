@@ -31,11 +31,23 @@
 #define FPGA_SPI_HZ 10000000
 #endif
 
-// Bound the compressed allocation on both sides of the link.
-constexpr size_t kMaxJpegBytes = 320 * 320 * 3;
+// Where the time of one sendImage()/sendJpeg() call went (microseconds).
+struct SendTiming {
+  uint32_t totalUs = 0;         // whole call: FPGA ready, mailbox, data, receipt(s)
+  uint32_t spiUs = 0;           // image data on the wire (first pass)
+  uint32_t displaySpiUs = 0;    // JPEG only: second pass for the FPGA's display
+  bool quad = false;
+};
 
 class SpiLink {
  public:
+  // A JPEG stream starts with this header: "JPEG" + file length (u32, little
+  // endian), and is zero-padded to a multiple of 4 bytes after the file.
+  static constexpr size_t kJpegHeader = 8;
+  static constexpr size_t kJpegPad = 3;
+  // FPGA user-status capability bits (set by the MicroBlaze app).
+  static constexpr uint16_t kStatusRgb888 = 0x0008;
+  static constexpr uint16_t kStatusJpeg = 0x0020;
   // Call once at boot. Allocates reusable DMA buffers and configures SPI2.
   // A true result means the local driver is initialized, not that an FPGA replied.
   bool begin();
@@ -46,11 +58,15 @@ class SpiLink {
   // animal is the expected class ID, not a classification inferred here.
   // true means a matching IMAGE index/count/CRC was received; otherwise error
   // describes the failure, and some bytes may already have reached the FPGA.
-  bool sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error);
-  bool sendImage(const uint8_t* data, size_t size, uint8_t depth, uint8_t animal,
-                 String& error, uint32_t& payloadUs);
-  bool sendJpeg(const uint8_t* data, size_t size, uint8_t animal, String& error,
-                uint32_t& payloadUs);
+  bool sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error, SendTiming* timing = nullptr);
+  // Send a JPEG file for the FPGA's hardware decoder. buffer holds kJpegHeader
+  // free bytes, then the jpegBytes-long file, then kJpegPad free bytes: the
+  // header and padding are written in place (no copy). If the FPGA's receipt
+  // asks for it (" show"), the same stream is sent a second time for its
+  // display. Same return/error contract as sendImage.
+  bool sendJpeg(uint8_t* buffer, size_t jpegBytes, uint8_t animal, String& error, SendTiming* timing = nullptr);
+  // User-status word from the most recent exchange (e.g. after ready()).
+  uint16_t userStatus() const { return user_; }
   // Supply clocks to pending replies and log text, including late CNN results.
   void drain();
   // Quad data lines configured (the FPGA decides per image whether to use them).
@@ -61,11 +77,14 @@ class SpiLink {
   bool exchange(uint8_t command, uint32_t mailbox = 0, const uint8_t* data = nullptr, size_t size = 0);
   // Check a received 8-byte header and update free_/available_/user_.
   bool parseHeader(const uint8_t* rx, uint8_t command, size_t size);
-  bool sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t animal,
-                 bool jpeg, String& error, uint32_t& payloadUs);
-  // Stream the frame payload with overlapped copying and SPI transfer.
-  bool sendPayload(const uint8_t* data, size_t total, bool quad, String& error,
-                   uint32_t& payloadUs);
+  // Stream the pixel payload: overlapped copy + transfer, single-line or quad.
+  bool sendPixels(const uint8_t* pixels, size_t total, bool quad, String& error, uint32_t* us = nullptr);
+  // Wait for the "<tag> <index> <bytes> bytes crc32=<hex>" receipt of the
+  // stream just sent and check it against expectedBytes_/expectedCrc_.
+  bool waitReceipt(const char* tag, String& error);
+  // Mailbox + stream + receipt, shared by raw and JPEG images. dd is the
+  // mailbox's low byte (0 = RGB565, 24 = RGB888, 0x4A = JPEG).
+  bool sendStream(const uint8_t* data, size_t size, uint8_t dd, uint8_t animal, String& error, SendTiming& timing);
   // Poll until only the selected mask bits match value or the deadline expires.
   bool waitUser(uint16_t mask, uint16_t value, uint32_t timeout);
   // Read bounded portions of the peer TX FIFO; assemble lines across reads.
@@ -93,7 +112,11 @@ class SpiLink {
   size_t expectedBytes_ = 0;
   // Receiving a receipt and verifying it are separate: a bad CRC still counts
   // as a received reply, but sendImage must return false for that transfer.
-  bool receipt_ = false, receiptValid_ = false, jpegRejected_ = false;
+  bool receipt_ = false, receiptValid_ = false;
+  // The receipt ended in " show": the FPGA wants the JPEG again for display.
+  bool receiptShow_ = false;
+  // Receipt line expected next: "IMAGE" (first pass) or "SHOW" (display pass).
+  const char* receiptTag_ = "IMAGE";
   String line_;
   // line_ persists between polls and is capped while parsing to bound RAM use.
 };

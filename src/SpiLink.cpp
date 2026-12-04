@@ -1,7 +1,24 @@
 #include "SpiLink.h"
 // Implementation of the original eight-byte SPI transport plus the RGB888
-// IMAGE mailbox extension and quad writes (wb_esp_spi v2.0). All calls
-// originate on the Arduino main thread.
+// IMAGE mailbox extension, quad writes (wb_esp_spi v2.0) and JPEG images
+// (wb_esp_spi v2.2 hardware decoder). All calls originate on the Arduino main
+// thread.
+//
+// IMAGE protocol (must match sw/apps/test_mbwb_esp_image_freertos.c):
+//   1. Mailbox 0x02IILLDD: II image index, LL expected class, DD format:
+//      0 = RGB565 (204,800 bytes), 24 = RGB888 (307,200 bytes),
+//      0x4A ('J') = JPEG (only if the FPGA sets kStatusJpeg).
+//   2. The FPGA sets user-status IMAGE (0x0004) when it is ready.
+//   3. The ESP32 WRITEs the stream: raw pixels, or for JPEG
+//        "JPEG" + u32 file length (little endian) + the .jpg file + 0..3
+//        zero bytes to a multiple of 4.
+//   4. The FPGA clears IMAGE and replies "IMAGE <II> <bytes> bytes crc32=<hex>"
+//      (count and CRC-32 of the whole stream, header and padding included).
+//      A JPEG receipt may end in " show": the FPGA classified the image from
+//      the hardware decoder and wants the same stream again to put it on its
+//      display. It sets IMAGE again when ready; the ESP32 resends the stream
+//      and the FPGA replies "SHOW <II> <bytes> bytes crc32=<hex>".
+//   5. "CLASS ..." lines with the result follow; they are only logged here.
 #include <algorithm>
 #include <cstring>
 #include "driver/gpio.h"
@@ -21,7 +38,7 @@ constexpr size_t kMinChunk = 512;
 // Quad write command (CMD.QUAD | CMD.WRITE) and the FPGA's "quad welcome"
 // user-status bit (set by the FPGA app while SW6 is down).
 constexpr uint8_t kCmdQuadWrite = 0x81;
-constexpr uint16_t kStatusQuad = 0x0010, kStatusJpeg = 0x0020;
+constexpr uint16_t kStatusQuad = 0x0010;
 constexpr bool kQuadPins = (FPGA_PIN_IO2 >= 0) && (FPGA_PIN_IO3 >= 0);
 
 // Ethernet / zlib CRC-32, matching the reference receiver.
@@ -174,14 +191,15 @@ bool SpiLink::readReplies() {
       if (c == '\n') {
         Serial.println(line_);
         unsigned int index = 0, count = 0, crc = 0;
-        // IMAGE is the delivery receipt. CLASS and startup text are logged but
-        // do not determine HTTP success. Ignore receipts for other image IDs.
-        if (sscanf(line_.c_str(), "IMAGE %u %u bytes crc32=%x", &index, &count, &crc) == 3 && index == activeIndex_) {
+        char tag[8] = {};
+        // IMAGE/SHOW is the delivery receipt. CLASS and startup text are logged
+        // but do not determine HTTP success. Ignore receipts for other image
+        // IDs, and the other tag (a late IMAGE while waiting for SHOW).
+        if (sscanf(line_.c_str(), "%7s %u %u bytes crc32=%x", tag, &index, &count, &crc) == 4 &&
+            strcmp(tag, receiptTag_) == 0 && index == activeIndex_) {
           receipt_ = true;
           receiptValid_ = count == expectedBytes_ && crc == expectedCrc_;
-        }
-        if (sscanf(line_.c_str(), "JPEG ERROR %u", &index) == 1 && index == activeIndex_) {
-          jpegRejected_ = true;
+          receiptShow_ = line_.endsWith(" show");
         }
         line_ = "";
       } else if (c != '\r') {
@@ -204,14 +222,13 @@ void SpiLink::drain() { if (exchange(0)) readReplies(); }
 // quad writes have no header, so a status poll refreshes it when it runs low.
 // The next chunk is copied from PSRAM into the other DMA buffer while the
 // current one is on the wire, so the link only pauses for the (short) poll.
-bool SpiLink::sendPayload(const uint8_t* data, size_t total, bool quad, String& error,
-                          uint32_t& payloadUs) {
+bool SpiLink::sendPixels(const uint8_t* pixels, size_t total, bool quad, String& error, uint32_t* elapsedUs) {
   const size_t off = quad ? 0 : kHeader;      // payload offset in the buffers
   uint8_t* cur = img_[0];
   uint8_t* nxt = img_[1];
   size_t sent = 0, ready = std::min(kChunk, total);
   uint32_t writes = 0, polls = 0;
-  memcpy(cur + off, data, ready);
+  memcpy(cur + off, pixels, ready);
   const uint32_t start = millis();
   const uint32_t t0 = micros();
 
@@ -255,7 +272,7 @@ bool SpiLink::sendPayload(const uint8_t* data, size_t total, bool quad, String& 
     }
     // While it transmits: copy the next chunk into the other buffer.
     const size_t next = std::min(kChunk, left - chunk);
-    if (next) memcpy(nxt + off, data + sent + chunk, next);
+    if (next) memcpy(nxt + off, pixels + sent + chunk, next);
     const esp_err_t result = spi_device_polling_end(dev, portMAX_DELAY);
     csHigh();
     ++writes;
@@ -273,7 +290,8 @@ bool SpiLink::sendPayload(const uint8_t* data, size_t total, bool quad, String& 
     ready = next;
     if ((writes & 0x0F) == 0) yield();
   }
-  const uint32_t us = payloadUs = micros() - t0;
+  const uint32_t us = micros() - t0;
+  if (elapsedUs) *elapsedUs = us;
   Serial.printf("[spi] %u bytes in %.1f ms (%.1f Mbit/s), %s, %u writes, %u polls\n",
                 static_cast<unsigned>(total), us / 1000.0, us ? total * 8.0 / us : 0.0,
                 quad ? "quad" : "single-line", static_cast<unsigned>(writes),
@@ -281,81 +299,95 @@ bool SpiLink::sendPayload(const uint8_t* data, size_t total, bool quad, String& 
   return true;
 }
 
-bool SpiLink::sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error) {
-  uint32_t payloadUs = 0;
-  return sendImage(pixels, 320U * 320U * (depth / 8U), depth, animal, error, payloadUs);
+bool SpiLink::waitReceipt(const char* tag, String& error) {
+  const uint32_t replyStart = millis();
+  // Clock the reverse channel until the receipt arrives. A completed local
+  // WRITE only proves transmission; matching count/CRC proves the peer
+  // received it.
+  while (!receipt_ && millis() - replyStart < 5000) {
+    if (!exchange(0) || !readReplies()) { error = "SPI reply read failed."; return false; }
+    delay(1);
+  }
+  if (!receipt_) { error = String("No ") + tag + " receipt from FPGA. Delivery could not be verified."; return false; }
+  if (!receiptValid_) { error = String("FPGA ") + tag + " receipt failed its byte count or CRC-32 check."; return false; }
+  return true;
 }
 
-bool SpiLink::sendImage(const uint8_t* data, size_t size, uint8_t depth, uint8_t animal,
-                        String& error, uint32_t& payloadUs) {
+bool SpiLink::sendStream(const uint8_t* data, size_t size, uint8_t dd, uint8_t animal, String& error, SendTiming& timing) {
+  drain();
+  // Clear old text/receipt state and calculate the expected checksum before
+  // starting the peer's image timeout. Data remains owned by the HTTP caller.
+  activeIndex_ = nextIndex_++;
+  expectedBytes_ = size;
+  expectedCrc_ = crc32(data, size);
+  receipt_ = receiptValid_ = receiptShow_ = false;
+  receiptTag_ = "IMAGE";
+  // 0x02IILLDD = command, image index, expected class, format selector. The
+  // legacy RGB565 selector is zero rather than decimal 16.
+  const uint32_t mailbox = 0x02000000u | (uint32_t(activeIndex_) << 16) | (uint32_t(animal) << 8) | dd;
+  if (!exchange(4, mailbox) || !waitUser(4, 4, 15000)) {
+    // Allow the FPGA to finish a previous classification/result display, then
+    // wait for IMAGE before clocking the first payload byte.
+    error = "FPGA did not accept the IMAGE mailbox request."; return false;
+  }
+  // The FPGA offers quad (user-status bit 0x0010) when its app allows it; use
+  // it only if this board has the IO2/IO3 wires configured.
+  timing.quad = quad_ && (user_ & kStatusQuad);
+  if (!sendPixels(data, size, timing.quad, error, &timing.spiUs)) return false;
+  return waitReceipt("IMAGE", error);
+}
+
+bool SpiLink::sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, String& error, SendTiming* timing) {
+  SendTiming local;
+  SendTiming& t = timing ? *timing : local;
+  t = SendTiming();
+  const uint32_t start = micros();
   if (depth != 16 && depth != 24) { error = "Unsupported image depth."; return false; }
-  if (size != 320U * 320U * (depth / 8U)) { error = "Invalid raw image length."; return false; }
-  return sendFrame(data, size, depth, animal, false, error, payloadUs);
-}
-
-bool SpiLink::sendJpeg(const uint8_t* data, size_t size, uint8_t animal, String& error,
-                       uint32_t& payloadUs) {
-  if (size < 4 || size > kMaxJpegBytes) { error = "Invalid JPEG length."; return false; }
-  return sendFrame(data, size, 0, animal, true, error, payloadUs);
-}
-
-bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t animal,
-                        bool jpeg, String& error, uint32_t& payloadUs) {
   if (!waitUser(5, 1, 15000)) { error = "FPGA not ready. Check wiring and run the FPGA image application."; return false; }
   // Mask 5 = READY|IMAGE; value 1 means READY with IMAGE cleared. The extra
-  // 0x0008 capability is deliberately outside that mask, so old peers qualify.
-  if (depth == 24 && !(user_ & 8)) {
+  // capability bits are deliberately outside that mask, so old peers qualify.
+  if (depth == 24 && !(user_ & kStatusRgb888)) {
     // Check BEFORE sending a mailbox: the original FPGA app would otherwise
     // consume only 204800 of the 307200 bytes and misinterpret the leftovers.
     error = "This FPGA receiver supports only 16-bit images. Install the supplied RGB888 receiver patch to send 24-bit images.";
     return false;
   }
-  if (jpeg && !(user_ & kStatusJpeg)) {
-    error = "This FPGA receiver does not support JPEG uploads.";
+  const bool ok = sendStream(pixels, 320 * 320 * (depth / 8), depth == 24 ? 24 : 0, animal, error, t);
+  t.totalUs = micros() - start;
+  return ok;
+}
+
+bool SpiLink::sendJpeg(uint8_t* buffer, size_t jpegBytes, uint8_t animal, String& error, SendTiming* timing) {
+  SendTiming local;
+  SendTiming& t = timing ? *timing : local;
+  t = SendTiming();
+  const uint32_t start = micros();
+  if (!waitUser(5, 1, 15000)) { error = "FPGA not ready. Check wiring and run the FPGA image application."; return false; }
+  if (!(user_ & kStatusJpeg)) {
+    // An app without the JPEG path would read the file as raw pixels.
+    error = "The FPGA reports no JPEG decoder. Load the JPEG-capable bitstream and app, or send raw pixels.";
     return false;
   }
-  drain();
-  // Clear old text/receipt state and calculate the expected checksum before
-  // starting the peer's image timeout. Pixels remain owned by the HTTP caller.
-  activeIndex_ = nextIndex_++;
-  expectedBytes_ = size;
-  expectedCrc_ = crc32(data, size);
-  receipt_ = receiptValid_ = jpegRejected_ = false;
-  // Low byte 0 retains the original RGB565 protocol; 24 selects RGB888.
-  // 0x02IILLDD = command, image index, expected class, depth selector. Decimal
-  // 24 occupies DD as 0x18; the legacy selector is zero rather than decimal 16.
-  const uint32_t mailbox = (jpeg ? 0x03000000u : 0x02000000u) | (uint32_t(activeIndex_) << 16) | (uint32_t(animal) << 8) | (depth == 24 ? 24u : 0u);
-  if (!exchange(4, mailbox) || !waitUser(4, 4, 15000)) {
-    // Allow the FPGA to finish a previous classification/result display, then
-    // wait for IMAGE before clocking the first pixel payload.
-    error = "FPGA did not accept the IMAGE mailbox request."; return false;
-  }
-  // The FPGA offers quad (user-status bit 0x0010) when its app allows it; use
-  // it only if this board has the IO2/IO3 wires configured.
-  const bool quad = quad_ && (user_ & kStatusQuad);
-  if (jpeg) {
-    const uint8_t header[] = {
-      static_cast<uint8_t>(size >> 24), static_cast<uint8_t>(size >> 16),
-      static_cast<uint8_t>(size >> 8), static_cast<uint8_t>(size),
-      static_cast<uint8_t>(expectedCrc_ >> 24), static_cast<uint8_t>(expectedCrc_ >> 16),
-      static_cast<uint8_t>(expectedCrc_ >> 8), static_cast<uint8_t>(expectedCrc_),
-    };
-    if (!exchange(1, 0, header, sizeof(header))) {
-      error = "SPI JPEG header write failed.";
-      return false;
+  // Stream = "JPEG" + u32 length (little endian) + file + zero padding to 4.
+  memcpy(buffer, "JPEG", 4);
+  for (int i = 0; i < 4; ++i) buffer[4 + i] = static_cast<uint8_t>(jpegBytes >> (8 * i));
+  const size_t pad = (4 - (jpegBytes & 3)) & 3;
+  memset(buffer + kJpegHeader + jpegBytes, 0, pad);
+  const size_t size = kJpegHeader + jpegBytes + pad;
+  bool ok = sendStream(buffer, size, 0x4A, animal, error, t);
+  if (ok && receiptShow_) {
+    // Display pass: the FPGA sets IMAGE again once it is ready for it.
+    receipt_ = receiptValid_ = receiptShow_ = false;
+    receiptTag_ = "SHOW";
+    if (!waitUser(4, 4, 5000)) {
+      error = "Classified, but the FPGA did not ask for the display pass.";
+      ok = false;
+    } else {
+      const bool quad = quad_ && (user_ & kStatusQuad);
+      ok = sendPixels(buffer, size, quad, error, &t.displaySpiUs) && waitReceipt("SHOW", error);
+      if (!ok) error = "Classified, but the display pass failed: " + error;
     }
   }
-  if (!sendPayload(data, size, quad, error, payloadUs)) return false;
-
-  const uint32_t replyStart = millis();
-  // Clock the reverse channel until IMAGE arrives. A completed local WRITE
-  // only proves transmission; matching count/CRC proves the peer received it.
-  while (!receipt_ && !jpegRejected_ && millis() - replyStart < (jpeg ? 15000U : 5000U)) {
-    if (!exchange(0) || !readReplies()) { error = "SPI reply read failed."; return false; }
-    delay(1);
-  }
-  if (jpeg && jpegRejected_) { error = "FPGA rejected the JPEG frame."; return false; }
-  if (!receipt_) { error = "No IMAGE receipt from FPGA. Delivery could not be verified."; return false; }
-  if (!receiptValid_) { error = "FPGA receipt failed its byte count or CRC-32 check."; return false; }
-  return true;
+  t.totalUs = micros() - start;
+  return ok;
 }
