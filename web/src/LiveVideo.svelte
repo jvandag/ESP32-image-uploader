@@ -5,6 +5,8 @@
   import { encodePixels, OUTPUT_SIZE } from './image.js';
   import { connectCloudCamera } from './cloudCamera.js';
 
+  const FPS_WINDOW_FRAMES = 30;
+
   let { hosted = false, requiresAccessKey = null, accessKey = '' } = $props();
 
   let video;
@@ -127,7 +129,8 @@
       let displayCounter = status?.videoDisplayed;
       starting = false;
       running = true;
-      const started = performance.now();
+      let lastReceiptAt = performance.now();
+      const frameTimings = [];
       let lastFrameTime = -1;
 
       async function sendFrame() {
@@ -192,8 +195,8 @@
           }
           frames += 1;
           lastFrameClass = result.classification ?? 'Unavailable';
-          const elapsed = performance.now() - started;
-          acceptedFps = frames * 1000 / elapsed;
+          const receivedAt = performance.now();
+          const previouslyDisplayed = displayed;
           const count = result.videoDisplayed;
           if (Number.isInteger(count) && count >= 0 && count <= 255) {
             if (Number.isInteger(displayCounter) && displayCounter >= 0) {
@@ -204,8 +207,17 @@
             }
             displayCounter = count;
             hasDisplayCounter = true;
-            displayedFps = displayed * 1000 / elapsed;
           }
+          frameTimings.push({ elapsed: receivedAt - lastReceiptAt, displayed: displayed - previouslyDisplayed });
+          lastReceiptAt = receivedAt;
+          if (frameTimings.length > FPS_WINDOW_FRAMES) frameTimings.shift();
+          let windowMs = 0, windowDisplayed = 0;
+          for (const frameTiming of frameTimings) {
+            windowMs += frameTiming.elapsed;
+            windowDisplayed += frameTiming.displayed;
+          }
+          acceptedFps = windowMs > 0 ? frameTimings.length * 1000 / windowMs : 0;
+          displayedFps = windowMs > 0 ? windowDisplayed * 1000 / windowMs : 0;
           // Sample the newest camera frame as soon as the sender is available.
           void sendFrame();
         } catch (e) {
