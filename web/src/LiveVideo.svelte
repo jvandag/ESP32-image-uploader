@@ -1,7 +1,7 @@
 <script>
   import { onDestroy } from 'svelte';
   import TransferTiming from './TransferTiming.svelte';
-  import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from './cameraSession.js';
+  import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE, defaultCameraFacing } from './cameraSession.js';
   import { encodePixels, OUTPUT_SIZE } from './image.js';
   import { connectCloudCamera } from './cloudCamera.js';
 
@@ -30,6 +30,7 @@
   let jpeg = $state(true);
   let rgbOnly = $state(false);
   let quality = $state(95);
+  let facing = $state(defaultCameraFacing());
 
   function disconnect(errorMessage) {
     connection?.abort();
@@ -71,6 +72,7 @@
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
         width: { ideal: 640 }, height: { ideal: 480 },
+        ...(facing ? { facingMode: { exact: facing } } : {}),
       } });
       if (signal.aborted) {
         stream.getTracks().forEach(track => track.stop());
@@ -103,6 +105,7 @@
     } catch (e) {
       if (signal.aborted) return;
       error = e.name === 'NotAllowedError' ? 'Camera access was denied. Allow it in your browser and try again.' : e.message;
+      if (e.name === 'OverconstrainedError') error = 'The selected camera is unavailable. Choose Automatic or another camera.';
       stop();
     }
   }
@@ -258,6 +261,13 @@
         <button type="button" class="primary" onclick={() => retryTransmission?.()}>Retry ESP32 connection</button>
       {/if}
     {:else}
+      <label>Camera
+        <select bind:value={facing}>
+          <option value="">Automatic</option>
+          <option value="user">Front</option>
+          <option value="environment">Rear</option>
+        </select>
+      </label>
       <button type="button" class="primary" onclick={start}>Start video</button>
     {/if}
     {#if starting}<p class="status" role="status">{previewing ? 'Connecting to the ESP32…' : 'Waiting for the camera…'}</p>{/if}

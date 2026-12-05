@@ -99,35 +99,47 @@ test('video sends after acceptance and counts LCD completions separately across 
   await expect(page.locator('input[type=file]:not([capture])')).toBeVisible();
 });
 
-test('taking a picture opens the device camera and releases it after capture', async ({ page }) => {
+test('taking a picture opens the device camera and releases it after capture', async ({ page }, testInfo) => {
   await page.evaluate(() => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 400;
-    navigator.mediaDevices.getUserMedia = async () => {
+    navigator.mediaDevices.getUserMedia = async ({ video }) => {
+      window.testFacing = video.facingMode;
       window.testPhotoCamera = canvas.captureStream();
       canvas.getContext('2d').fillRect(0, 0, 400, 400);
       return window.testPhotoCamera;
     };
   });
+  const camera = page.getByRole('combobox', { name: 'Camera' });
+  await expect(camera).toHaveValue(testInfo.project.use.isMobile ? 'user' : '');
+  if (!testInfo.project.use.isMobile) await camera.selectOption('user');
   await page.getByRole('button', { name: 'Take a picture' }).click();
   await expect(page.locator('video[aria-label="Photo camera preview"]')).toBeVisible();
+  expect(await page.evaluate(() => window.testFacing)).toEqual({ exact: 'user' });
   await page.getByRole('button', { name: 'Capture photo' }).click();
   await expect(page.getByRole('button', { name: 'Use this crop' })).toBeVisible();
   expect(await page.evaluate(() => window.testPhotoCamera.getVideoTracks()[0].readyState)).toBe('ended');
 });
 
-test('video releases the camera after 15 minutes', async ({ page }) => {
+test('video releases the camera after 15 minutes', async ({ page }, testInfo) => {
   await page.clock.install();
   await page.evaluate(() => {
     const canvas = document.createElement('canvas');
     window.testCamera = canvas.captureStream();
     canvas.getContext('2d').fillRect(0, 0, 1, 1);
-    navigator.mediaDevices.getUserMedia = async () => window.testCamera;
+    navigator.mediaDevices.getUserMedia = async ({ video }) => {
+      window.testFacing = video.facingMode;
+      return window.testCamera;
+    };
   });
   await page.route('**/api/image?**', route => route.fulfill({ json: { ok: true } }));
   await page.getByText('Video mode', { exact: true }).click();
+  const camera = page.getByRole('combobox', { name: 'Camera' });
+  await expect(camera).toHaveValue(testInfo.project.use.isMobile ? 'user' : '');
+  if (!testInfo.project.use.isMobile) await camera.selectOption('user');
   await page.getByRole('button', { name: 'Start video' }).click();
   await expect(page.getByRole('button', { name: 'Stop video' })).toBeVisible();
+  expect(await page.evaluate(() => window.testFacing)).toEqual({ exact: 'user' });
   await page.clock.fastForward(15 * 60 * 1000);
   await expect(page.getByRole('alert')).toContainText('Video stopped after 15 minutes');
   await expect(page.getByRole('button', { name: 'Start video' })).toBeEnabled();

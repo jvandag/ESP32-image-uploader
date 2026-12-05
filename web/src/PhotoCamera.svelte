@@ -1,10 +1,12 @@
 <script>
   import { onDestroy } from 'svelte';
+  import { defaultCameraFacing } from './cameraSession.js';
 
   let { disabled = false, onCapture } = $props();
   let session, stream;
   let preview = $state();
   let open = $state(false), ready = $state(false), capturing = $state(false), error = $state('');
+  let facing = $state(defaultCameraFacing());
 
   $effect(() => { if (disabled) close(); });
 
@@ -28,7 +30,10 @@
     open = true;
     try {
       const camera = await navigator.mediaDevices.getUserMedia({
-        audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false, video: {
+          facingMode: facing ? { exact: facing } : { ideal: 'environment' },
+          width: { ideal: 1280 }, height: { ideal: 720 },
+        },
       });
       if (controller.signal.aborted) {
         camera.getTracks().forEach(track => track.stop());
@@ -45,6 +50,7 @@
     } catch (cause) {
       if (controller.signal.aborted) return;
       error = cause.name === 'NotAllowedError' ? 'Camera access was denied. Allow camera access and try again.' : 'Could not open the camera.';
+      if (cause.name === 'OverconstrainedError') error = 'The selected camera is unavailable. Choose Automatic or another camera.';
       close();
     }
   }
@@ -78,6 +84,13 @@
   <button type="button" class="primary" disabled={!ready || capturing} onclick={capture}>Capture photo</button>
   <button type="button" class="secondary" onclick={close}>Cancel camera</button>
 {:else}
+  <label>Camera
+    <select bind:value={facing} {disabled}>
+      <option value="">Automatic</option>
+      <option value="user">Front</option>
+      <option value="environment">Rear</option>
+    </select>
+  </label>
   <button type="button" class="secondary camera" {disabled} onclick={start}>Take a picture</button>
 {/if}
 {#if error}<p class="error" role="alert">{error}</p>{/if}
