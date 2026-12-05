@@ -344,17 +344,23 @@ test('uploads baseline 4:2:0 JPEG with the selected quality and shows delivery t
     expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xd8]);
     expect([...bytes.subarray(-2)]).toEqual([0xff, 0xd9]);
     const segments = new Map();
+    const quantTables = [];
     for (let offset = 2; offset + 4 <= bytes.length && bytes[offset + 1] !== 0xda;) {
       expect(bytes[offset]).toBe(0xff);
       const length = bytes.readUInt16BE(offset + 2);
-      segments.set(bytes[offset + 1], bytes.subarray(offset + 4, offset + 2 + length));
+      const marker = bytes[offset + 1];
+      const payload = bytes.subarray(offset + 4, offset + 2 + length);
+      if (marker === 0xdb) quantTables.push(payload);
+      segments.set(marker, payload);
       offset += 2 + length;
     }
     const frame = segments.get(0xc0);
     expect(frame).toBeDefined();
     expect([...frame.subarray(0, 6)]).toEqual([8, 1, 64, 1, 64, 3]);
     expect([frame[7], frame[10], frame[13]]).toEqual([0x22, 0x11, 0x11]);
-    quantizers.push(segments.get(0xdb)[1]);
+    // The FPGA loads only one 8-bit quantization table per DQT segment.
+    expect(quantTables.map(table => [table[0], table.length])).toEqual([[0, 65], [1, 65]]);
+    quantizers.push(quantTables[0][1]);
   }
   expect(quantizers[0]).toBeLessThan(quantizers[1]);
 });

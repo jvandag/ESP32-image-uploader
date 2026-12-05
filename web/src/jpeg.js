@@ -10,6 +10,35 @@ async function loadEncoder() {
   await init(await WebAssembly.compile(await response.arrayBuffer()));
 }
 
+function fpgaJpegBlob(encoded) {
+  const bytes = new Uint8Array(encoded);
+  const parts = [bytes.subarray(0, 2)]; // SOI
+  for (let offset = 2; offset + 4 <= bytes.length;) {
+    const marker = bytes[offset + 1];
+    const end = offset + 2 + (bytes[offset + 2] * 256 + bytes[offset + 3]);
+    if (bytes[offset] !== 0xff || end < offset + 4 || end > bytes.length) break;
+    if (marker === 0xda) {
+      parts.push(bytes.subarray(offset)); // Keep the scan header, entropy data, and EOI together.
+      return new Blob(parts, { type: 'image/jpeg' });
+    }
+    if (marker === 0xdb) {
+      // jpeg_dqt.v reads one table ID per DQT segment. MozJPEG packs both
+      // tables into one segment, which makes the FPGA overwrite the first.
+      const tableSize = 65; // One precision/ID byte followed by 64 8-bit values.
+      const start = offset + 4;
+      if (end === start || (end - start) % tableSize !== 0) break;
+      for (let table = start; table < end; table += tableSize) {
+        if (bytes[table] > 3) throw new Error('Unsupported JPEG quantization table.');
+        parts.push(new Uint8Array([0xff, 0xdb, 0x00, tableSize + 2]), bytes.subarray(table, table + tableSize));
+      }
+    } else {
+      parts.push(bytes.subarray(offset, end));
+    }
+    offset = end;
+  }
+  throw new Error('Could not prepare the JPEG for the FPGA.');
+}
+
 export async function prepareJpeg(image, crop, quality) {
   const { context } = cropCanvas(image, crop);
   return encodeJpegFrame(context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE), quality);
@@ -33,5 +62,6 @@ export async function encodeJpegFrame(data, quality) {
     // Generate consistent Huffman tables for the encoded coefficients.
     optimize_coding: true,
   });
-  return { blob: new Blob([bytes], { type: 'image/jpeg' }), compressionMs: performance.now() - started };
+  const blob = fpgaJpegBlob(bytes);
+  return { blob, compressionMs: performance.now() - started };
 }
