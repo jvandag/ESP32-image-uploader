@@ -438,3 +438,8 @@ web/playwright-report/
 test/.build/
 data/
 include/secrets.h
+include/cloud-secrets.h
+cloud/dist/
+.wrangler/
+.dev.vars*
+.npm-cache/

@@ -1,0 +1,259 @@
+import { DurableObject } from 'cloudflare:workers';
+import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from '../web/src/cameraSession.js';
+
+const PIXELS = 320 * 320;
+const PROTOCOL = 'esp32-camera-v1';
+const CLASSES = ['bird', 'cat', 'dog', 'horse'];
+const TOKEN = /^[a-f0-9]{64}$/;
+const LEASE_TIMEOUT_MS = 8000;
+const ACQUIRE = 1, RELEASE = 2, GRANTED = 3, DENIED = 4;
+const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends.';
+
+function validImage(message) {
+  if (!(message instanceof ArrayBuffer) || message.byteLength < 6) return false;
+  const bytes = new Uint8Array(message);
+  const format = bytes[4], animal = bytes[5], size = bytes.length - 6;
+  if (animal > 3 && !(animal === 255 && (format === 0 || format === 16))) return false;
+  if (format === 0) return size >= 4 && size <= PIXELS * 3 && bytes[6] === 255 && bytes[7] === 216 &&
+    bytes.at(-2) === 255 && bytes.at(-1) === 217;
+  return (format === 16 || format === 24) && size === PIXELS * format / 8;
+}
+
+function leasePacket(action, id) {
+  const packet = new DataView(new ArrayBuffer(5));
+  packet.setUint8(0, action);
+  packet.setUint32(1, id);
+  return packet.buffer;
+}
+
+function matches(value, secret) {
+  if (!TOKEN.test(value ?? '') || !TOKEN.test(secret ?? '')) return false;
+  const encoder = new TextEncoder();
+  return crypto.subtle.timingSafeEqual(encoder.encode(value), encoder.encode(secret));
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const publicCamera = env.PUBLIC_CAMERA === 'true';
+    if (request.method === 'GET' && url.pathname === '/api/camera-config') {
+      return Response.json({ requiresAccessKey: !publicCamera }, { headers: { 'Cache-Control': 'no-store' } });
+    }
+    const role = url.pathname === '/api/camera' ? 'phone' :
+      url.pathname === '/api/device' ? 'device' : null;
+    if (!role) return new Response('Not found', { status: 404 });
+    if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return new Response('WebSocket required', { status: 426 });
+    }
+    if (role === 'phone') {
+      const protocols = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim());
+      const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+      const origin = `${local && url.protocol === 'http:' ? 'http:' : 'https:'}//${url.host}`;
+      const allowed = publicCamera ? protocols.length === 1 :
+        protocols.length === 2 && matches(protocols[1], env.CAMERA_TOKEN);
+      if (request.headers.get('Origin') !== origin || protocols[0] !== PROTOCOL || !allowed) {
+        return new Response('Forbidden', { status: 403 });
+      }
+    } else {
+      if (!matches(request.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1], env.DEVICE_TOKEN)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      if (request.headers.get('X-Camera-Protocol') !== '3') {
+        return new Response('ESP32 firmware update required', { status: 426 });
+      }
+    }
+    // Forward only the trusted role to the internal object. Each deployment pairs one device.
+    return env.CAMERA.getByName('camera').fetch(`https://relay.internal/${role}`, {
+      headers: { Upgrade: 'websocket' },
+    });
+  },
+};
+
+export class CameraRelay extends DurableObject {
+  socket(role) {
+    return this.ctx.getWebSockets(role).find(socket => socket.readyState === WebSocket.OPEN &&
+      (role === 'device' || socket.deserializeAttachment()?.leaseId));
+  }
+
+  release(phone) {
+    const owner = phone.deserializeAttachment();
+    if (!owner?.leaseId) return;
+    // Mark the slot free even if the client takes time to acknowledge the close.
+    phone.serializeAttachment({ role: owner.role, connection: owner.connection });
+    const device = this.socket('device');
+    const state = device?.deserializeAttachment();
+    if (state?.leaseId !== owner.leaseId) return;
+    device.serializeAttachment({ ...state, leaseId: null });
+    device.send(leasePacket(RELEASE, owner.leaseId));
+  }
+
+  stopPhone(phone, error, closeCode = 1008) {
+    this.release(phone);
+    phone.send(JSON.stringify({ error }));
+    phone.close(closeCode, error);
+  }
+
+  expiryMessage(session) {
+    return session.granted ? CAMERA_TIMEOUT_MESSAGE : 'The ESP32 did not grant permission. Try again.';
+  }
+
+  async fetch(request) {
+    const role = new URL(request.url).pathname.slice(1);
+    const [client, server] = Object.values(new WebSocketPair());
+    const headers = role === 'phone' ? { 'Sec-WebSocket-Protocol': PROTOCOL } : {};
+    this.ctx.acceptWebSocket(server, [role]);
+    const state = { role, connection: crypto.randomUUID() };
+    server.serializeAttachment(state);
+
+    const others = this.ctx.getWebSockets(role).filter(socket => socket !== server && socket.readyState === WebSocket.OPEN);
+    if (role === 'device') {
+      for (const old of others) old.close(1012, 'ESP32 reconnected');
+      const phone = this.socket('phone');
+      if (phone) this.stopPhone(phone, 'ESP32 reconnected. Start video again.', 1012);
+    } else {
+      for (const phone of others) {
+        const session = phone.deserializeAttachment();
+        if (session.leaseId && Date.now() >= session.expiresAt) {
+          this.stopPhone(phone, this.expiryMessage(session));
+        }
+      }
+      const device = this.socket('device');
+      const attached = device?.deserializeAttachment();
+      if (others.some(phone => phone.deserializeAttachment().leaseId) || attached?.leaseId || attached?.pending) {
+        this.stopPhone(server, BUSY_MESSAGE);
+      } else if (!device) {
+        this.stopPhone(server, 'ESP32 is offline.');
+      } else {
+        const leaseId = crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+        const expiresAt = Date.now() + LEASE_TIMEOUT_MS;
+        server.serializeAttachment({ ...state, leaseId, expiresAt, granted: false });
+        device.serializeAttachment({ ...attached, leaseId });
+        device.send(leasePacket(ACQUIRE, leaseId));
+        await this.ctx.storage.setAlarm(expiresAt);
+      }
+    }
+    return new Response(null, { status: 101, headers, webSocket: client });
+  }
+
+  async webSocketMessage(socket, message) {
+    const sender = socket.deserializeAttachment();
+    if (socket.readyState !== WebSocket.OPEN || socket !== this.socket(sender.role)) return;
+    if (sender.role === 'phone') {
+      if (!sender.granted || Date.now() >= sender.expiresAt) {
+        this.stopPhone(socket, this.expiryMessage(sender));
+        return;
+      }
+      if (message === 'CLOCK') {
+        socket.send(JSON.stringify({ clockMs: Date.now() }));
+        return;
+      }
+      if (!validImage(message)) {
+        socket.close(1003, 'Invalid image payload');
+        return;
+      }
+      const device = this.socket('device');
+      if (!device) { socket.close(1013, 'ESP32 is offline'); return; }
+      const state = device.deserializeAttachment();
+      if (state.leaseId !== sender.leaseId) { this.stopPhone(socket, BUSY_MESSAGE); return; }
+      const id = new DataView(message).getUint32(0);
+      if (state.pending) {
+        if (Date.now() - state.pending.since > 25000) device.close(1011, 'FPGA receipt timed out');
+        socket.send(JSON.stringify({ id, ok: false, error: 'ESP32 is still processing a frame. Try again.' }));
+        return;
+      }
+      // Store ownership on the device socket so an old receipt cannot reach a new browser.
+      device.serializeAttachment({ ...state, display: null, pending: { id, owner: sender.connection, since: Date.now(), size: message.byteLength - 6 } });
+      device.send(message);
+      return;
+    }
+
+    if (message instanceof ArrayBuffer && message.byteLength === 5) {
+      const packet = new DataView(message);
+      const action = packet.getUint8(0), leaseId = packet.getUint32(1);
+      const phone = this.socket('phone');
+      const session = phone?.deserializeAttachment();
+      if (sender.leaseId !== leaseId || session?.leaseId !== leaseId || session.granted) return;
+      if (Date.now() >= session.expiresAt) { this.stopPhone(phone, this.expiryMessage(session)); return; }
+      if (action === DENIED) { this.stopPhone(phone, BUSY_MESSAGE); return; }
+      if (action !== GRANTED) { socket.close(1003, 'Invalid ESP32 permission reply'); return; }
+      const expiresAt = Date.now() + CAMERA_SESSION_MS;
+      phone.serializeAttachment({ ...session, granted: true, expiresAt });
+      await this.ctx.storage.setAlarm(expiresAt);
+      phone.send(JSON.stringify({ ready: true, timingClock: true }));
+      return;
+    }
+    if (message instanceof ArrayBuffer && message.byteLength === 8) {
+      const view = new DataView(message);
+      const phone = this.socket('phone');
+      if (sender.display?.id === view.getUint32(0) && phone?.deserializeAttachment().connection === sender.display.owner) {
+        phone.send(JSON.stringify({ displayId: sender.display.id, lcdMs: view.getUint32(4) / 10 }));
+      }
+      socket.serializeAttachment({ ...sender, display: null });
+      return;
+    }
+    if (!(message instanceof ArrayBuffer) || ![7, 35].includes(message.byteLength)) {
+      socket.close(1003, 'Invalid ESP32 receipt');
+      return;
+    }
+    const id = new DataView(message).getUint32(0);
+    if (!sender.pending || id !== sender.pending.id) {
+      socket.close(1008, 'Unexpected ESP32 receipt');
+      return;
+    }
+    socket.serializeAttachment({ ...sender, pending: null, display: sender.pending });
+    const phone = this.socket('phone');
+    if (phone?.deserializeAttachment().connection !== sender.pending.owner) return;
+    const [, , , , status, classification, displayed] = new Uint8Array(message);
+    const result = status & 1
+      ? { id, ok: true, spiBytes: sender.pending.size, classification: CLASSES[classification] ?? null, videoDisplayed: status & 2 ? displayed : null }
+      : { id, ok: false, error: 'ESP32 could not deliver the frame. Check the FPGA and serial log.' };
+    // Failed receipts reuse the classification byte. Older firmware sends 0xff.
+    if (!result.ok && classification === 1) {
+      result.error = 'Run the current ddr2_test application on the FPGA to use browser video.';
+    } else if (!result.ok && classification === 2) {
+      result.code = 'jpeg-video-unsupported';
+      result.error = 'The FPGA supports RGB565 video only. Turn off JPEG compression.';
+    }
+    if (message.byteLength === 35) {
+      const view = new DataView(message);
+      const processing = view.getUint32(11), classification = view.getUint32(15);
+      result.timing = {
+        spiPayloadMs: view.getUint32(7) ? view.getUint32(7) / 1000 : null,
+        fpgaProcessingMs: processing === 0xffffffff ? null : processing / 10,
+        fpgaClassificationMs: classification === 0xffffffff ? null : classification / 10,
+        deviceArrivalMs: Number(view.getBigUint64(19)),
+        deviceReplyMs: Number(view.getBigUint64(27)),
+      };
+    }
+    phone.send(JSON.stringify(result));
+  }
+
+  async alarm() {
+    const phone = this.socket('phone');
+    if (!phone) return;
+    const session = phone.deserializeAttachment();
+    if (!session.leaseId) return;
+    if (Date.now() >= session.expiresAt) {
+      this.stopPhone(phone, this.expiryMessage(session));
+    } else {
+      // An alarm from an earlier session can run after a new browser connects.
+      await this.ctx.storage.setAlarm(session.expiresAt);
+    }
+  }
+
+  webSocketClose(socket) {
+    const role = socket.deserializeAttachment()?.role;
+    if (role === 'phone') this.release(socket);
+    // Explicitly finish the closing handshake on compatibility dates before automatic close replies.
+    if (socket.readyState === WebSocket.CLOSING) socket.close();
+    if (role === 'device' && !this.socket('device')) {
+      const phone = this.socket('phone');
+      if (phone) this.stopPhone(phone, 'ESP32 disconnected', 1013);
+    }
+  }
+
+  webSocketError(socket) {
+    if (socket.readyState === WebSocket.OPEN) socket.close(1011, 'Connection error');
+    this.webSocketClose(socket);
+  }
+}

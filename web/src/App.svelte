@@ -2,6 +2,10 @@
   // This component owns the editing workflow and HTTP lifecycle. image.js owns
   // the pixel math, while the ESP32 owns SPI delivery and receipt verification.
   import { onMount } from 'svelte';
+  import LiveVideo from './LiveVideo.svelte';
+  import PhotoCamera from './PhotoCamera.svelte';
+  import TransferTiming from './TransferTiming.svelte';
+  import { connectCloudCamera } from './cloudCamera.js';
   import { MAX_FILE_BYTES, cropRectangle, prepareImage, validateDimensions } from './image.js';
 
   // These IDs are protocol values, not UI positions. Keep them synchronized
@@ -13,26 +17,62 @@
   // width/height/side are ORIGINAL pixels. Slider x/y are percentages, not
   // pixels; cropRectangle translates them into legal top-left coordinates.
   let width = $state(0), height = $state(0), side = $state(320);
-  let jpeg = $state(false), quality = $state(95), jpegAvailable = $state(false);
+  let jpeg = $state(true), quality = $state(95), jpegAvailable = $state(true);
   let preparing = $state(false);
+  const hosted = import.meta.env.MODE === 'cloud';
+  let requiresAccessKey = $state(null), accessKey = $state('');
+  let inputMode = $state(hosted ? 'video' : 'photo');
   let x = $state(50), y = $state(50), depth = $state(16), animal = $state(1);
   // cropped selects edit vs preview mode; prepared holds {bytes,preview}.
   // loading covers local file decode; busy covers upload plus the SPI receipt.
   let cropped = $state(false), prepared = $state(null), busy = $state(false), loading = $state(false);
   let error = $state(''), message = $state(''), progress = $state(0), device = $state('Checking device…');
+  let lastPhotoClass = $state('');
+  let timing = $state(null);
   // Incrementing this token prevents an older asynchronous decode from winning
   // if another selection is started before it finishes.
   let generation = 0;
   // $derived recalculates only from its reactive dependencies. Avoid invoking
   // the dimension validator before a valid image has supplied width/height.
   const crop = $derived(width >= 320 ? cropRectangle(width, height, side, x, y) : null);
+  const canPan = $derived(crop && !busy && !loading && (crop.size < width || crop.size < height));
+  let pan = $state(null);
+
+  function startPan(event) {
+    if (!canPan || !event.isPrimary || event.button !== 0) return;
+    const stage = event.currentTarget.parentElement.getBoundingClientRect();
+    pan = {
+      id: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      x,
+      y,
+      travelX: stage.width * (width - crop.size) / width,
+      travelY: stage.height * (height - crop.size) / height,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function movePan(event) {
+    if (!canPan || pan?.id !== event.pointerId) return;
+    if (pan.travelX > 0) x = panPosition(pan.x, event.clientX - pan.clientX, pan.travelX);
+    if (pan.travelY > 0) y = panPosition(pan.y, event.clientY - pan.clientY, pan.travelY);
+  }
+
+  function panPosition(start, delta, travel) {
+    return Math.round(Math.max(0, Math.min(100, start + 100 * delta / travel)) * 10) / 10;
+  }
+
+  function endPan(event) {
+    if (pan?.id === event.pointerId) pan = null;
+  }
 
   $effect(() => {
     prepared = null;
     preparing = false;
     if (!cropped || !image || !crop) return;
     const sourceImage = image, sourceCrop = crop;
-    if (!jpeg) {
+    if (!jpeg || !jpegAvailable) {
       try { prepared = prepareImage(sourceImage, sourceCrop, depth); }
       catch (e) { error = e.message; }
       return;
@@ -43,10 +83,11 @@
     let active = true, previewUrl;
     import('./jpeg.js').then(({ prepareJpeg }) => {
       if (active) return prepareJpeg(sourceImage, sourceCrop, selectedQuality);
-    }).then(blob => {
-      if (!active) return;
+    }).then(result => {
+      if (!active || !result) return;
+      const { blob, compressionMs } = result;
       previewUrl = URL.createObjectURL(blob);
-      prepared = { blob, preview: previewUrl };
+      prepared = { blob, compressionMs, preview: previewUrl };
     }).catch(e => {
       if (active) error = e.message || 'JPEG compression failed.';
     }).finally(() => {
@@ -59,6 +100,17 @@
   });
 
   onMount(() => {
+    if (hosted) {
+      jpegAvailable = true;
+      const controller = new AbortController();
+      fetch('/api/camera-config', { cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) })
+        .then(async response => {
+          if (!response.ok) throw new Error();
+          const config = await response.json();
+          if (typeof config?.requiresAccessKey === 'boolean') requiresAccessKey = config.requiresAccessKey;
+        }).catch(() => {});
+      return () => { controller.abort(); if (source) URL.revokeObjectURL(source); };
+    }
     // A one-time, best-effort status probe. Failure does not disable local
     // editing: users can crop offline and connect to the ESP32 before Submit.
     const controller = new AbortController();
@@ -74,8 +126,7 @@
     return () => { controller.abort(); if (source) URL.revokeObjectURL(source); };
   });
 
-  async function loadFile(event) {
-    const file = event.currentTarget.files?.[0];
+  async function loadImage(file) {
     if (!file) return;
     const token = ++generation;
     error = ''; message = ''; loading = true;
@@ -118,12 +169,37 @@
   function submit() {
     if (!prepared || busy) return;
     busy = true; error = ''; message = ''; progress = 0;
+    const compressionMs = prepared.compressionMs;
+    timing = Number.isFinite(compressionMs) ? { compressionMs } : null;
     const form = new FormData();
     const jpegBlob = prepared.blob;
     const body = jpegBlob ?? new Blob([prepared.bytes], { type: 'application/octet-stream' });
+    if (hosted) {
+      const token = requiresAccessKey ? accessKey.trim() : '';
+      if (requiresAccessKey === null || (requiresAccessKey && !/^[a-f0-9]{64}$/.test(token))) {
+        busy = false;
+        error = requiresAccessKey === null ? 'Relay settings are unavailable. Reload the page to try again.' : 'Enter the camera access key.';
+        return;
+      }
+      const controller = new AbortController();
+      connectCloudCamera(token, controller.signal).then(async send => {
+        const result = await send(new Uint8Array(await body.arrayBuffer()), jpegBlob ? 0 : depth, animal);
+        timing = { ...result.timing, compressionMs, displayPending: !!result.display };
+        if (!result.ok) throw new Error(result.error || 'The device could not forward the image.');
+        lastPhotoClass = result.classification ?? 'Unavailable';
+        message = `All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.`;
+        if (result.display) timing = { ...timing, lcdMs: await result.display, displayPending: false };
+      }).catch(e => {
+        if (e.timing) timing = { ...timing, ...e.timing, compressionMs };
+        error = e.message || 'Unexpected response from the ESP32.';
+      })
+        .finally(() => { controller.abort(); busy = false; });
+      return;
+    }
     form.append('image', body, jpegBlob ? 'image.jpg' : 'image.rgb');
     const format = jpegBlob ? `format=jpeg&bytes=${body.size}` : `depth=${depth}`;
     const request = new XMLHttpRequest();
+    let uploadFinished;
     request.open('POST', `/api/image?${format}&animal=${animal}`);
     request.timeout = 90000;
     // Allow time for Wi-Fi plus the FPGA readiness/transfer/receipt stages.
@@ -132,21 +208,43 @@
       // The busy state persists until the final response/error/timeout arrives.
       if (event.lengthComputable) progress = Math.round(event.loaded / event.total * 100);
     };
-    request.onload = () => {
+    request.upload.onload = () => { uploadFinished = performance.now(); };
+    request.onload = async () => {
       busy = false;
       try {
         const result = JSON.parse(request.responseText);
+        const finished = performance.now();
+        const elapsed = finished - started;
+        const uploadMs = uploadFinished == null ? null : uploadFinished - started;
+        const returnMs = uploadMs == null ? null : elapsed - uploadMs - result.deviceResponseMs;
+        timing = { ...result, compressionMs, uploadMs, returnMs: returnMs >= 0 ? returnMs : null, totalMs: elapsed };
         // An HTTP response can still represent failure. Only the explicit
         // successful device result reports that the FPGA's count/CRC matched.
         if (request.status !== 200 || !result.ok) throw new Error(result.error || 'The device could not forward the image.');
-        const elapsed = performance.now() - started;
+        lastPhotoClass = result.classification ?? 'Unavailable';
         const spiTime = Number.isFinite(result.spiPayloadMs) ? ` SPI payload: ${result.spiPayloadMs.toFixed(1)} ms.` : '';
-        message = `Image received by the FPGA in ${elapsed.toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.${spiTime}`;
+        message = `FPGA responded in ${elapsed.toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.${spiTime}`;
+        if (Number.isInteger(result.displayId)) {
+          const record = timing;
+          timing.displayPending = true;
+          const deadline = performance.now() + 5000;
+          try {
+            while (timing === record && performance.now() < deadline) {
+              const response = await fetch(`/api/lcd-timing?id=${result.displayId}`, { cache: 'no-store', signal: AbortSignal.timeout(1000) });
+              if (response.status !== 202) {
+                if (response.ok) record.lcdMs = (await response.json()).lcdMs;
+                break;
+              }
+              await new Promise(resolve => setTimeout(resolve, 100));
+            }
+          } catch { /* The prediction and its timings are already displayed. */ }
+          finally { record.displayPending = false; }
+        }
       } catch (e) { error = e.message || 'Unexpected response from the ESP32.'; }
     };
-    request.onerror = () => { busy = false; error = 'Connection lost. Reconnect to the ESP32 and try again.'; };
+    request.onerror = () => { busy = false; timing = { compressionMs, totalMs: performance.now() - started }; error = 'Connection lost. Reconnect to the ESP32 and try again.'; };
     // Network errors/timeouts are distinct from a well-formed HTTP error JSON.
-    request.ontimeout = () => { busy = false; error = 'The device timed out. Check the FPGA and its SPI wiring before retrying.'; };
+    request.ontimeout = () => { busy = false; timing = { compressionMs, totalMs: performance.now() - started }; error = 'The device timed out. Check the FPGA and its SPI wiring before retrying.'; };
     const started = performance.now();
     request.send(form);
   }
@@ -159,26 +257,41 @@
 <main>
   <header>
     <div class="brand"><span class="mark" aria-hidden="true">◈</span> FIELD / IMAGE LINK</div>
-    <p class="connection">{device}</p>
+    {#if !hosted}<p class="connection">{device}</p>{/if}
   </header>
   <section class="intro">
     <p class="eyebrow">ESP32 ANIMAL CLASSIFIER</p>
-    <h1>A photo, ready<br />for the next step.</h1>
-    <p>Choose a bird, cat, dog, or horse. Frame your image, choose its upload format, and send it to your device.</p>
+    <h1>Animal classifier</h1>
+    <p>Upload a photo or send live video to the FPGA.</p>
   </section>
 
+  <fieldset class="input-modes" disabled={busy}>
+    <legend>Input mode</legend>
+    <div class="animals">
+      <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Picture mode</label>
+      <label class:chosen={inputMode === 'video'}><input type="radio" name="input-mode" value="video" bind:group={inputMode} />Video mode</label>
+    </div>
+  </fieldset>
+  {#if requiresAccessKey}
+    <label>Camera access key <input type="password" autocomplete="off" bind:value={accessKey} /></label>
+  {/if}
+
+  {#if inputMode === 'video'}
+    <LiveVideo {hosted} {requiresAccessKey} {accessKey} />
+  {:else}
   <div class="workspace">
     <!-- The left panel follows three states: choose a file, adjust the square,
          then preview/submit. Disabled controls prevent mutation during upload. -->
     <section class="panel controls" aria-label="Image controls">
       <h2>Your image</h2>
+      <PhotoCamera disabled={busy || loading} onCapture={loadImage} />
       <label class="upload" class:disabled={busy || loading}>
         <!-- Keep a native file input for mobile pickers and keyboard access.
              CSS stretches the transparent input across the styled label. -->
         <span class="upload-icon" aria-hidden="true">＋</span>
-        <strong>{loading ? 'Opening image…' : image ? 'Choose another photo' : 'Choose a photo'}</strong>
+        <strong>{loading ? 'Opening image…' : 'Upload an image'}</strong>
         <span>JPEG, PNG, WebP, AVIF, or BMP · up to 30 MB</span>
-        <input type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp" onchange={loadFile} disabled={busy || loading} />
+        <input type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp" onchange={event => loadImage(event.currentTarget.files?.[0])} disabled={busy || loading} />
       </label>
       <p class="hint">Minimum 320 × 320 pixels. Any starting aspect ratio.</p>
       <fieldset disabled={busy}>
@@ -214,7 +327,7 @@
           {#if jpegAvailable}
             <label><input type="checkbox" bind:checked={jpeg} onchange={() => { error = ''; message = ''; }} /> JPEG compression</label>
           {/if}
-          {#if jpeg}
+          {#if jpeg && jpegAvailable}
             <label for="quality">JPEG quality <span>{quality}%</span></label>
             <input id="quality" type="range" min="1" max="100" step="1" bind:value={quality} />
           {:else}
@@ -229,31 +342,50 @@
       <div aria-live="polite" aria-atomic="true">
         <!-- Announce status updates accessibly without moving keyboard focus.
              Upload progress and downstream SPI verification are separate phases. -->
-        {#if busy}<p class="status">{progress < 100 ? `Uploading… ${progress}%` : 'Upload complete. Sending over SPI and checking receipt…'}</p><progress value={progress} max="100" aria-label="Upload progress"></progress>{/if}
+        {#if busy}
+          {#if hosted}<p class="status">Waiting for the FPGA receipt…</p>
+          {:else}<p class="status">{progress < 100 ? `Uploading… ${progress}%` : 'Upload complete. Sending over SPI and checking receipt…'}</p><progress value={progress} max="100" aria-label="Upload progress"></progress>{/if}
+        {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         {#if message}<p class="success">{message}</p>{/if}
+        {#if lastPhotoClass}<p class="status">Last submitted photo <strong class="prediction">{lastPhotoClass}</strong></p>{/if}
+        <TransferTiming {timing} />
       </div>
     </section>
 
     <section class="panel preview" aria-label="Image preview">
       <!-- Preview mode shows the small, encoded-then-decoded output. Edit mode
-           shows the original image with a purely visual crop overlay. -->
+           shows the original image with an editable crop overlay. -->
       <div class="preview-heading"><h2>{cropped ? 'Ready to send' : 'Find your frame'}</h2><span class="badge">{cropped ? '320 × 320' : '1 : 1 CROP'}</span></div>
       {#if image && crop}
         {#if cropped && prepared}
           <div class="output"><img src={prepared.preview} alt="Cropped 320 by 320 upload preview" /></div>
-          <p class="caption">{jpeg ? `JPEG at ${quality}%` : `${depth}-bit`} upload preview · {((prepared.blob?.size ?? prepared.bytes.length) / 1024).toFixed(1)} KiB</p>
+          <p class="caption">{prepared.blob ? `JPEG at ${quality}%` : `${depth}-bit`} upload preview · {((prepared.blob?.size ?? prepared.bytes.length) / 1024).toFixed(1)} KiB</p>
         {:else}
           <!-- Keep the displayed source aspect ratio and cap its height through
                a proportional max-width. Overlay percentages then stay aligned
                even for a tall portrait in a narrow mobile panel. -->
           <div class="crop-stage" style:aspect-ratio={`${width} / ${height}`} style:max-width={`min(100%, ${500 * width / height}px)`}>
-            <img src={source} alt="Original upload with a square crop outline" />
-            <div class="crop-box" style:left={`${crop.x / width * 100}%`} style:top={`${crop.y / height * 100}%`} style:width={`${crop.size / width * 100}%`} style:height={`${crop.size / height * 100}%`}><span></span></div>
+            <img src={source} alt="Original upload with a square crop outline" draggable="false" />
+            <div
+              class="crop-box"
+              class:pannable={canPan}
+              class:panning={pan !== null}
+              aria-hidden="true"
+              onpointerdown={startPan}
+              onpointermove={movePan}
+              onpointerup={endPan}
+              onpointercancel={endPan}
+              onlostpointercapture={endPan}
+              style:left={`${crop.x / width * 100}%`}
+              style:top={`${crop.y / height * 100}%`}
+              style:width={`${crop.size / width * 100}%`}
+              style:height={`${crop.size / height * 100}%`}
+            ></div>
             <!-- The overlay does not crop the source DOM image; the identical
                  pixel rectangle is passed to canvas when the crop is confirmed. -->
           </div>
-          <p class="caption">{filename} · {width} × {height} px<br />Use the sliders to position and size your crop.</p>
+          <p class="caption">{filename} · {width} × {height} px<br />Drag the crop box to move it, or use the sliders to position and resize it.</p>
         {/if}
       {:else}
         <div class="empty"><div class="frame" aria-hidden="true">◈</div><h3>Room for your subject.</h3><p>Your photo and square crop preview<br />will appear here.</p></div>
@@ -261,5 +393,17 @@
       <div class="preview-footer"><span>PROCESSED IN YOUR BROWSER</span><span>320 × 320 PX OUTPUT</span></div>
     </section>
   </div>
+  {/if}
   <footer>Browser → HTTP upload → ESP32 → SPI → FPGA</footer>
 </main>
+
+<style>
+  .input-modes {
+    max-width: 360px;
+    margin: 0 0 24px;
+  }
+
+  .input-modes .animals {
+    grid-template-columns: repeat(2, 1fr);
+  }
+</style>
