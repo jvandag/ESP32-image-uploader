@@ -29,7 +29,18 @@
 #endif
 
 // HTTP uses port 80 on either the joined network or the ESP32's own access point.
-WebServer server(80);
+class UploadWebServer : public WebServer {
+ public:
+  using WebServer::WebServer;
+
+  void handleClient() {
+    // WebServer 2.0.17 retains collected header values across requests.
+    for (int i = 0; i < _headerKeysCount; ++i) _currentHeaders[i].value = "";
+    WebServer::handleClient();
+  }
+};
+
+UploadWebServer server(80);
 SpiLink fpgaLink;
 // Keep failures visible through HTTP rather than formatting flash or hanging at
 // startup if the filesystem or SPI initialization fails.
@@ -67,6 +78,27 @@ void failUpload(const char* error) {
   uploadError = error;
   free(uploadPixels);
   uploadPixels = nullptr;
+}
+
+void allocatePayload() {
+  // Each pixel occupies 2 bytes (RGB565) or 3 bytes (RGB888). Prefer external
+  // PSRAM to keep internal memory available for Wi-Fi and DMA. A sufficiently
+  // large internal-heap allocation remains usable if PSRAM is unavailable.
+  uploadPixels = static_cast<uint8_t*>(heap_caps_malloc(expectedBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!uploadPixels) uploadPixels = static_cast<uint8_t*>(heap_caps_malloc(expectedBytes, MALLOC_CAP_8BIT));
+  if (!uploadPixels) failUpload("Insufficient memory. Enable PSRAM or select 16-bit color.");
+}
+
+void completeUpload() {
+  receivedUs = micros();
+  uploadComplete = uploadPixels && uploadBytes == expectedBytes && !uploadError.length();
+  if (!uploadComplete && !uploadError.length()) failUpload("Incomplete image payload.");
+  if (uploadComplete && uploadJpeg &&
+      (uploadPixels[0] != 0xff || uploadPixels[1] != 0xd8 ||
+       uploadPixels[uploadBytes - 2] != 0xff || uploadPixels[uploadBytes - 1] != 0xd9)) {
+    uploadComplete = false;
+    failUpload("Invalid JPEG markers.");
+  }
 }
 
 // Buffer in PSRAM where available; never write uploaded photos to flash.
@@ -107,12 +139,7 @@ void receiveUpload() {
     } else {
       expectedBytes = 320 * 320 * (uploadDepth / 8);
     }
-    // Each pixel occupies 2 bytes (RGB565) or 3 bytes (RGB888). Prefer external
-    // PSRAM to keep internal memory available for Wi-Fi and DMA. A sufficiently
-    // large internal-heap allocation remains usable if PSRAM is unavailable.
-    uploadPixels = static_cast<uint8_t*>(heap_caps_malloc(expectedBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!uploadPixels) uploadPixels = static_cast<uint8_t*>(heap_caps_malloc(expectedBytes, MALLOC_CAP_8BIT));
-    if (!uploadPixels) failUpload("Insufficient memory. Enable PSRAM or select 16-bit color.");
+    allocatePayload();
   } else if (upload.status == UPLOAD_FILE_WRITE) {
     // currentSize is this chunk's size, not the total received so far. Check
     // remaining capacity before memcpy to prevent writing beyond the buffer.
@@ -121,15 +148,7 @@ void receiveUpload() {
     memcpy(uploadPixels + uploadBytes, upload.buf, upload.currentSize);
     uploadBytes += upload.currentSize;
   } else if (upload.status == UPLOAD_FILE_END) {
-    receivedUs = micros();
-    uploadComplete = uploadPixels && uploadBytes == expectedBytes && !uploadError.length();
-    if (!uploadComplete && !uploadError.length()) failUpload("Incomplete image payload.");
-    if (uploadComplete && uploadJpeg &&
-        (uploadPixels[0] != 0xff || uploadPixels[1] != 0xd8 ||
-         uploadPixels[uploadBytes - 2] != 0xff || uploadPixels[uploadBytes - 1] != 0xd9)) {
-      uploadComplete = false;
-      failUpload("Invalid JPEG markers.");
-    }
+    completeUpload();
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
     // A disconnected phone must not leave a large allocation behind.
     failUpload("Upload aborted.");
@@ -208,6 +227,79 @@ void finishUpload() {
   }
 }
 
+// WebServer 2.0.17's raw callbacks run before URL arguments are parsed.
+// Direct POST metadata therefore lives in headers. Read exactly Content-Length
+// into PSRAM, since the library's raw loop otherwise asks for a full chunk
+// even at the end of the body and can wait for a socket timeout.
+class DirectUploadHandler : public RequestHandler {
+ public:
+  bool canHandle(HTTPMethod method, String uri) override {
+    return method == HTTP_POST && uri == "/api/image/direct";
+  }
+
+  bool canRaw(String uri) override { return uri == "/api/image/direct"; }
+
+  void raw(WebServer& web, String, HTTPRaw& body) override {
+    if (body.status != RAW_START) return;
+    releaseUpload();
+    uploadStarted = true;
+    uploadError = "";
+    receiveStartedUs = micros();
+
+    const int length = web.clientContentLength();
+    // Mark the body handled so WebServer leaves its raw read loop. On invalid
+    // requests the ordinary error response closes the connection.
+    body.totalSize = static_cast<size_t>(length);
+    const String format = web.header("X-Image-Format");
+    const String type = web.header("Content-Type");
+    if (length <= 0 || web.header("Content-Length") != String(length) ||
+        web.header("Transfer-Encoding").length() ||
+        (format == "jpeg" ? type != "image/jpeg" : type != "application/octet-stream")) {
+      failUpload("Invalid direct upload length or content type.");
+      return;
+    }
+
+    const String animal = web.header("X-Image-Animal");
+    if ((format != "jpeg" && format != "raw16" && format != "raw24") ||
+        (animal != "0" && animal != "1" && animal != "2" && animal != "3")) {
+      failUpload("Expected X-Image-Format jpeg, raw16 or raw24 and X-Image-Animal 0..3.");
+      return;
+    }
+    uploadAnimal = animal.toInt();
+    uploadJpeg = format == "jpeg";
+    uploadDepth = uploadJpeg ? 0 : format == "raw16" ? 16 : 24;
+    expectedBytes = uploadJpeg ? length : 320U * 320U * (uploadDepth / 8U);
+    if (expectedBytes != static_cast<size_t>(length) ||
+        (uploadJpeg && (length < 4 || static_cast<size_t>(length) > kMaxJpegBytes))) {
+      failUpload("Direct upload length does not match the image format.");
+      return;
+    }
+    allocatePayload();
+    if (!uploadPixels) return;
+
+    WiFiClient client = web.client();
+    uint32_t lastByteMs = millis();
+    while (uploadBytes < expectedBytes) {
+      const int count = client.read(uploadPixels + uploadBytes, expectedBytes - uploadBytes);
+      if (count > 0) {
+        uploadBytes += static_cast<size_t>(count);
+        lastByteMs = millis();
+      } else if (!client.connected() || millis() - lastByteMs >= HTTP_MAX_POST_WAIT) {
+        failUpload("Direct upload ended before the complete image arrived.");
+        return;
+      } else {
+        delay(1);
+      }
+    }
+    completeUpload();
+  }
+
+  bool handle(WebServer&, HTTPMethod, String) override {
+    finishUpload();
+    return true;
+  }
+};
+
 // Prefer a configured infrastructure network. An empty SSID or a connection
 // failure starts a self-contained AP, so no router/internet is needed to use it.
 void connectNetwork() {
@@ -250,8 +342,12 @@ void setup() {
   server.on("/api/status", HTTP_GET, [] {
     const bool ready = spiReady && fpgaLink.ready();
     const int displayed = ready ? fpgaLink.displayedVideoCount() : -1;
-    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true,\"videoDisplayed\":" + displayed + "}");
+    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true,\"directUpload\":true,\"videoDisplayed\":" + displayed + "}");
   });
+  const char* directHeaders[] = {"Content-Type", "Content-Length", "Transfer-Encoding",
+                                 "X-Image-Format", "X-Image-Animal"};
+  server.collectHeaders(directHeaders, sizeof(directHeaders) / sizeof(*directHeaders));
+  server.addHandler(new DirectUploadHandler());
   server.on("/api/image", HTTP_POST, finishUpload, receiveUpload);
   server.on("/api/lcd-timing", HTTP_GET, [] {
     if (!localDisplayPending || server.arg("id") != String(localDisplayId) || localDisplayIndex != fpgaLink.imageIndex()) {

@@ -24,7 +24,8 @@ static struct Peer {
   uint16_t user = 9, free = 4096;
   // mailbox records the most recent announcement; expected is inferred from
   // its depth selector rather than from the sender's memory buffer.
-  uint32_t mailbox = 0, jpegCrc = 0;
+  uint32_t mailbox = 0;
+  std::vector<uint8_t> jpegWire;
   bool jpegHeader = false, rejectJpeg = false, rejectVideo = false;
   size_t expected = 0, transactions = 0;
   std::vector<uint8_t> received;
@@ -83,10 +84,11 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
     // selector zero and decimal selector 24 imply different complete lengths.
     peer.mailbox = (uint32_t(tx[4]) << 24) | (uint32_t(tx[5]) << 16) | (uint32_t(tx[6]) << 8) | tx[7];
     const unsigned mode = peer.mailbox >> 24;
-    assert(mode == 2 || (mode == 3 && (peer.user & 0x20)));
-    assert(tx[7] == 0 || (mode == 2 && tx[7] == 24) ||
+    assert(mode == 2);
+    const bool jpeg = tx[7] == 0x4a && (peer.user & 0x20);
+    assert(jpeg || tx[7] == 0 || (mode == 2 && tx[7] == 24) ||
            (mode == 2 && tx[6] == SpiLink::kVideoLabel && tx[7] == 0x80 && (peer.user & 0x80)));
-    if (mode == 2) peer.expected = 320 * 320 * (tx[7] == 24 ? 3 : 2);
+    if (!jpeg) peer.expected = 320 * 320 * (tx[7] == 24 ? 3 : 2);
     else peer.jpegHeader = true;
     peer.user |= 4;
   } else if (tx[0] == 1) {
@@ -97,14 +99,21 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
     peer.free -= static_cast<uint16_t>(n);
     if (peer.jpegHeader) {
       assert(n == 8);
-      peer.expected = (size_t(tx[8]) << 24) | (size_t(tx[9]) << 16) | (size_t(tx[10]) << 8) | tx[11];
-      peer.jpegCrc = (uint32_t(tx[12]) << 24) | (uint32_t(tx[13]) << 16) | (uint32_t(tx[14]) << 8) | tx[15];
+      assert(memcmp(tx + 8, "JPEG", 4) == 0);
+      peer.expected = size_t(tx[12]) | (size_t(tx[13]) << 8) | (size_t(tx[14]) << 16) | (size_t(tx[15]) << 24);
+      peer.jpegWire.assign(tx + 8, tx + bytes);
       peer.jpegHeader = false;
       return ESP_OK;
     }
     const bool pipeline = (peer.mailbox & 255) == 0x80;
     const bool trailer = pipeline && peer.received.size() == peer.expected;
-    if (trailer) {
+    const bool jpeg = (peer.mailbox & 255) == 0x4a;
+    const size_t pad = jpeg ? (4 - (peer.expected & 3)) & 3 : 0;
+    if (jpeg) peer.jpegWire.insert(peer.jpegWire.end(), tx + 8, tx + bytes);
+    if (jpeg && peer.received.size() == peer.expected) {
+      assert(n == pad);
+      assert(std::all_of(tx + 8, tx + bytes, [](uint8_t b) { return b == 0; }));
+    } else if (trailer) {
       assert(n == 4);
       std::vector<uint8_t> wire = peer.received;
       wire.insert(wire.end(), tx + 8, tx + bytes);
@@ -113,9 +122,10 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
       peer.received.insert(peer.received.end(), tx + 8, tx + bytes);
     }
     assert(peer.received.size() <= peer.expected);
-    if (peer.received.size() == peer.expected && (!pipeline || trailer)) {
+    if (peer.received.size() == peer.expected && (!pipeline || trailer) &&
+        (!jpeg || peer.jpegWire.size() == 8 + peer.expected + pad)) {
       peer.user &= ~4;
-      if (peer.mailbox >> 24 == 3) assert(peer.jpegCrc == referenceCrc(peer.received));
+
       if (peer.rejectVideo) {
         peer.reply = "VIDEO ERROR " + std::to_string((peer.mailbox >> 16) & 255) + "\r\n";
       } else if (peer.rejectJpeg) {
@@ -126,7 +136,7 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
         char reply[128];
         const unsigned index = (peer.mailbox >> 16) & 255;
         snprintf(reply, sizeof(reply), "CLASS %u dog 10.0 ms PASS\r\nIMAGE %u %zu bytes crc32=%08x\r\n",
-                 (index + 255) & 255, index, peer.received.size(), referenceCrc(peer.received) ^ unsigned(peer.badCrc));
+                 (index + 255) & 255, index, jpeg ? peer.jpegWire.size() : peer.received.size(), referenceCrc(jpeg ? peer.jpegWire : peer.received) ^ unsigned(peer.badCrc));
         const std::string prediction = "CLASS " + std::to_string(index) + " cat 10.0 ms PASS\r\n";
         if (((peer.mailbox >> 8) & 255) == SpiLink::kVideoLabel) {
           peer.reply = prediction + reply;
@@ -226,7 +236,7 @@ int main() {
   assert(!link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs) && peer.mailbox == 0);
   reset(); peer.user |= 0x20;
   assert(link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs));
-  assert(peer.received == jpeg && (peer.mailbox >> 24) == 3 && ((peer.mailbox >> 8) & 255) == 2);
+  assert(peer.received == jpeg && (peer.mailbox & 0xFF0000FF) == 0x0200004A && ((peer.mailbox >> 8) & 255) == 2);
   reset(); peer.user |= 0x20; peer.rejectJpeg = true;
   assert(!link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs) && error.contains("rejected the JPEG"));
   reset(); peer.user |= 0xE0;
@@ -234,7 +244,7 @@ int main() {
   assert(error.contains("JPEG video"));
   reset(); peer.user |= 0xFFE2;
   assert(link.sendJpeg(jpeg.data(), jpeg.size(), SpiLink::kVideoLabel, error, payloadUs));
-  assert((peer.mailbox & 0xFF00FFFF) == 0x0300FF00 && peer.received == jpeg);
+  assert((peer.mailbox & 0xFF00FFFF) == 0x0200FF4A && peer.received == jpeg);
   assert(link.classification() && strcmp(link.classification(), "cat") == 0);
   reset();
   assert(!link.sendImage(pixels.data(), 16, SpiLink::kVideoLabel, error) && peer.mailbox == 0);

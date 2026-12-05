@@ -24,15 +24,15 @@ constexpr uint8_t kCmdQuadWrite = 0x81;
 constexpr uint16_t kStatusQuad = 0x0010, kStatusJpeg = 0x0020, kStatusVideo = 0x0040;
 constexpr uint16_t kStatusPipeline = 0x0080;
 constexpr uint16_t kStatusJpegVideo = 0x0002;
-constexpr uint8_t kVideoDepth = 0x80;
+constexpr uint8_t kVideoDepth = 0x80, kJpegSelector = 0x4A;
 constexpr bool kQuadPins = (FPGA_PIN_IO2 >= 0) && (FPGA_PIN_IO3 >= 0);
 
 // Ethernet / zlib CRC-32, matching the reference receiver.
 // Start with all ones, process least-significant bits using reflected polynomial
 // 0xEDB88320, then invert. This checksum is over PIXEL BYTES only, not headers.
 // A bitwise implementation avoids allocating a lookup table on the ESP32.
-uint32_t crc32(const uint8_t* data, size_t size) {
-  uint32_t crc = 0xFFFFFFFF;
+uint32_t crc32(const uint8_t* data, size_t size, uint32_t previous = 0) {
+  uint32_t crc = ~previous;
   while (size--) {
     crc ^= *data++;
     // 0 - (crc & 1) is either 0x00000000 or 0xFFFFFFFF in unsigned arithmetic;
@@ -351,7 +351,7 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
   // starting the peer's image timeout. Pixels remain owned by the HTTP caller.
   activeIndex_ = nextIndex_++;
   expectedBytes_ = size;
-  expectedCrc_ = crc32(data, size);
+  expectedCrc_ = jpeg ? 0 : crc32(data, size);
   receipt_ = receiptValid_ = frameRejected_ = false;
   classificationReceived_ = false;
   classification_ = nullptr;
@@ -359,8 +359,8 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
   // Low byte 0 retains the original RGB565 protocol; 24 selects RGB888.
   // 0x02IILLDD = command, image index, expected class, depth selector. Decimal
   // 24 occupies DD as 0x18; the legacy selector is zero rather than decimal 16.
-  const uint8_t selector = pipeline ? kVideoDepth : depth == 24 ? 24 : 0;
-  const uint32_t mailbox = (jpeg ? 0x03000000u : 0x02000000u) | (uint32_t(activeIndex_) << 16) | (uint32_t(animal) << 8) | selector;
+  const uint8_t selector = jpeg ? kJpegSelector : pipeline ? kVideoDepth : depth == 24 ? 24 : 0;
+  const uint32_t mailbox = 0x02000000u | (uint32_t(activeIndex_) << 16) | (uint32_t(animal) << 8) | selector;
   if (!exchange(4, mailbox) || !waitUser(4, 4, 15000)) {
     // Allow the FPGA to finish a previous classification/result display, then
     // wait for IMAGE before clocking the first pixel payload.
@@ -369,19 +369,24 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
   // The FPGA offers quad (user-status bit 0x0010) when its app allows it; use
   // it only if this board has the IO2/IO3 wires configured.
   const bool quad = quad_ && (user_ & kStatusQuad);
+  const uint8_t padding[3] = {};
+  const size_t padBytes = (4 - (size & 3)) & 3;
   if (jpeg) {
     const uint8_t header[] = {
-      static_cast<uint8_t>(size >> 24), static_cast<uint8_t>(size >> 16),
-      static_cast<uint8_t>(size >> 8), static_cast<uint8_t>(size),
-      static_cast<uint8_t>(expectedCrc_ >> 24), static_cast<uint8_t>(expectedCrc_ >> 16),
-      static_cast<uint8_t>(expectedCrc_ >> 8), static_cast<uint8_t>(expectedCrc_),
+      'J', 'P', 'E', 'G',
+      static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8),
+      static_cast<uint8_t>(size >> 16), static_cast<uint8_t>(size >> 24),
     };
-    if (!exchange(1, 0, header, sizeof(header))) {
-      error = "SPI JPEG header write failed.";
-      return false;
-    }
+    expectedBytes_ = sizeof(header) + size + padBytes;
+    expectedCrc_ = crc32(padding, padBytes, crc32(data, size, crc32(header, sizeof(header))));
+    uint32_t headerUs = 0;
+    if (!sendPayload(header, sizeof(header), quad, error, headerUs)) return false;
   }
   if (!sendPayload(data, size, quad, error, payloadUs)) return false;
+  if (jpeg && padBytes) {
+    uint32_t paddingUs = 0;
+    if (!sendPayload(padding, padBytes, quad, error, paddingUs)) return false;
+  }
   if (pipeline) {
     const uint8_t trailer[] = {
       static_cast<uint8_t>(expectedCrc_), static_cast<uint8_t>(expectedCrc_ >> 8),
