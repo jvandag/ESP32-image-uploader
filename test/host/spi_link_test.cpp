@@ -25,11 +25,12 @@ static struct Peer {
   // mailbox records the most recent announcement; expected is inferred from
   // its depth selector rather than from the sender's memory buffer.
   uint32_t mailbox = 0, jpegCrc = 0;
-  bool jpegHeader = false, rejectJpeg = false;
+  bool jpegHeader = false, rejectJpeg = false, rejectVideo = false;
   size_t expected = 0, transactions = 0;
   std::vector<uint8_t> received;
   // Accumulate pixel bytes for exact equality checks and queue return text.
   std::string reply;
+  std::string pendingClass;
 } peer;
 
 static uint32_t referenceCrc(const std::vector<uint8_t>& bytes) {
@@ -83,7 +84,8 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
     peer.mailbox = (uint32_t(tx[4]) << 24) | (uint32_t(tx[5]) << 16) | (uint32_t(tx[6]) << 8) | tx[7];
     const unsigned mode = peer.mailbox >> 24;
     assert(mode == 2 || (mode == 3 && (peer.user & 0x20)));
-    assert(tx[7] == 0 || (mode == 2 && tx[7] == 24));
+    assert(tx[7] == 0 || (mode == 2 && tx[7] == 24) ||
+           (mode == 2 && tx[6] == SpiLink::kVideoLabel && tx[7] == 0x80 && (peer.user & 0x80)));
     if (mode == 2) peer.expected = 320 * 320 * (tx[7] == 24 ? 3 : 2);
     else peer.jpegHeader = true;
     peer.user |= 4;
@@ -100,21 +102,38 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
       peer.jpegHeader = false;
       return ESP_OK;
     }
-    peer.received.insert(peer.received.end(), tx + 8, tx + bytes);
+    const bool pipeline = (peer.mailbox & 255) == 0x80;
+    const bool trailer = pipeline && peer.received.size() == peer.expected;
+    if (trailer) {
+      assert(n == 4);
+      std::vector<uint8_t> wire = peer.received;
+      wire.insert(wire.end(), tx + 8, tx + bytes);
+      assert(referenceCrc(wire) == 0x2144DF1C);
+    } else {
+      peer.received.insert(peer.received.end(), tx + 8, tx + bytes);
+    }
     assert(peer.received.size() <= peer.expected);
-    if (peer.received.size() == peer.expected) {
+    if (peer.received.size() == peer.expected && (!pipeline || trailer)) {
       peer.user &= ~4;
       if (peer.mailbox >> 24 == 3) assert(peer.jpegCrc == referenceCrc(peer.received));
-      if (peer.rejectJpeg) {
+      if (peer.rejectVideo) {
+        peer.reply = "VIDEO ERROR " + std::to_string((peer.mailbox >> 16) & 255) + "\r\n";
+      } else if (peer.rejectJpeg) {
         peer.reply = "JPEG ERROR " + std::to_string((peer.mailbox >> 16) & 255) + "\r\n";
       } else if (!peer.noReply) {
         // Produce the same CRLF-delimited receipt/classification text as the
         // receiver. badCrc flips one checksum bit; noReply skips the reply.
         char reply[128];
-        snprintf(reply, sizeof(reply), "IMAGE %u %zu bytes crc32=%08x\r\nCLASS %u cat 10.0 ms PASS\r\n",
-                 (peer.mailbox >> 16) & 255, peer.received.size(), referenceCrc(peer.received) ^ unsigned(peer.badCrc),
-                 (peer.mailbox >> 16) & 255);
-        peer.reply = reply;
+        const unsigned index = (peer.mailbox >> 16) & 255;
+        snprintf(reply, sizeof(reply), "CLASS %u dog 10.0 ms PASS\r\nIMAGE %u %zu bytes crc32=%08x\r\n",
+                 (index + 255) & 255, index, peer.received.size(), referenceCrc(peer.received) ^ unsigned(peer.badCrc));
+        const std::string prediction = "CLASS " + std::to_string(index) + " cat 10.0 ms PASS\r\n";
+        if (((peer.mailbox >> 8) & 255) == SpiLink::kVideoLabel) {
+          peer.reply = prediction + reply;
+        } else {
+          peer.reply = reply;
+          peer.pendingClass = prediction;
+        }
       }
     }
   } else if (tx[0] == 2) {
@@ -123,6 +142,7 @@ esp_err_t spi_device_polling_transmit(spi_device_handle_t device, spi_transactio
     const size_t n = std::min(bytes - 8, peer.reply.size());
     memcpy(rx + 8, peer.reply.data(), n);
     peer.reply.erase(0, n);
+    if (peer.reply.empty()) peer.reply.swap(peer.pendingClass);
   } else {
     assert(tx[0] == 0);
     // Simulate the CPU draining slowly, only during status polls.
@@ -176,6 +196,7 @@ int main() {
         // Success requires exact byte preservation, correct mailbox metadata,
         // and many FIFO-limited transfers instead of a single unchecked write.
         assert(ok && error.length() == 0);
+        assert(link.classification() && strcmp(link.classification(), "cat") == 0);
         assert(peer.received == pixels);
         assert((peer.mailbox & 255) == (depth == 24 ? 24u : 0u));
         assert(((peer.mailbox >> 8) & 255) == 1);
@@ -208,5 +229,19 @@ int main() {
   assert(peer.received == jpeg && (peer.mailbox >> 24) == 3 && ((peer.mailbox >> 8) & 255) == 2);
   reset(); peer.user |= 0x20; peer.rejectJpeg = true;
   assert(!link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs) && error.contains("rejected the JPEG"));
+  reset();
+  assert(!link.sendImage(pixels.data(), 16, SpiLink::kVideoLabel, error) && peer.mailbox == 0);
+  assert(error.contains("support video mode"));
+  reset(); peer.user |= 0x40;
+  assert(link.sendImage(pixels.data(), 16, SpiLink::kVideoLabel, error));
+  assert((peer.mailbox & 0xFF00FFFF) == 0x0200FF00 && peer.received.size() == 320 * 320 * 2);
+  assert(link.displayedVideoCount() == -1);
+  reset(); peer.user |= 0xFFC0;
+  assert(link.sendImage(pixels.data(), 16, SpiLink::kVideoLabel, error));
+  assert((peer.mailbox & 0xFF00FFFF) == 0x0200FF80 && peer.received.size() == 320 * 320 * 2);
+  assert(link.displayedVideoCount() == 255);
+  assert(link.classification() && strcmp(link.classification(), "cat") == 0);
+  reset(); peer.user |= 0xC0; peer.rejectVideo = true;
+  assert(!link.sendImage(pixels.data(), 16, SpiLink::kVideoLabel, error) && error.contains("could not process"));
   std::cout << "SPI tests passed: JPEG capability, metadata, verification and rejection; RGB565/RGB888, legacy compatibility, FIFO flow control, CRC mismatch, missing receipt, bad sync, stalled receiver.\n";
 }

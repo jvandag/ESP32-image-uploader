@@ -26,7 +26,7 @@ The page shows browser-to-FPGA elapsed time and SPI payload time after a success
 3. Adjust the square crop's size and horizontal/vertical position. The crop never selects less than 320×320 source pixels. Preview it, or return to adjust the crop.
 4. Use the two-position slider to choose 16 or 24 bits **per pixel**. The browser resizes the selected area to exactly 320×320 and converts the pixels before uploading. The preview shows the selected upload precision. Transparency is composited onto white.
 5. Submit sends one binary file in an HTTP multipart POST. RGB565 is 204,800 bytes; RGB888 is 307,200 bytes. These are raw pixels, not JPEG/PNG files or Base64. The ESP32 buffers the complete image in PSRAM (falling back to heap), validates its size, and forwards the bytes unchanged over SPI. Uploaded photos are never written to flash.
-6. Success means the FPGA returned the expected byte count and matching CRC-32. Classification replies are printed to the ESP32 serial monitor; the web success message confirms delivery, not classification.
+6. Success means the FPGA returned the expected byte count and matching CRC-32. The web UI also shows the FPGA's prediction for the last submitted photo. Video mode updates the prediction with each acknowledged frame. The upload response uses `classification: null` when a prediction is unavailable.
 
 HTTP is sufficient for this request/response upload and works over the ESP32 access point or a shared Wi-Fi network. WebSockets would not inherently improve the image transfer rate; actual throughput depends on Wi-Fi and how quickly the FPGA drains its SPI FIFO.
 
@@ -189,6 +189,10 @@ npm.cmd run dev
 
 Vite proxies `/api` to that device address. Use the computer's network IP to open the dev UI on a phone connected to the same network. Cropping and preview work with no ESP32 connected; Submit requires the device.
 
+For laptop camera streaming, connect the laptop to the ESP32 and open `http://localhost:5173` (or the localhost port Vite prints). Select **Video mode**, click **Start video**, and grant camera access. The browser sends the newest available center-cropped 320×320 RGB565 frame after each receipt, with one upload in flight and no FPS cap. The receiving task can replace an undisplayed frame in the spare DDR2 buffer while the LCD draws. The LCD task waits when the spare buffer is being written. A frame becomes available for drawing only after its CRC passes and the FPGA finishes classification. The page reports FPGA acceptance and LCD completion rates separately. **Stop video** and **Upload picture** both release the camera. This uses the existing bitstream and quad SPI wiring.
+
+Video frames use `POST /api/image?mode=video&depth=16` with the usual multipart `image` field. The ESP32 requires FPGA capability bit `0x0040` and sends the RGB565 image mailbox with label `0xFF`. FPGA capability bit `0x0080` enables depth selector `0x80`, which adds a four-byte little-endian CRC-32 trailer to the SPI payload. `IMAGE` confirms validation and classification, while `VIDEO ERROR <index>` indicates failure. The ESP32 exposes the rolling LCD completion counter from `USER[15:8]` as `videoDisplayed` in status and video receipts. The browser samples that counter while streaming, so the last receipt may precede the last LCD completion. With a receiver advertising only `0x0040`, the ESP32 uses selector `0x00` and the receipt follows drawing.
+
 ```powershell
 # From web/:
 npm.cmd run check
@@ -202,3 +206,25 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-spi.ps1
 ```
 
 The browser tests use installed Microsoft Edge and exercise desktop and mobile layouts with a mocked HTTP endpoint. The native SPI tests require Visual Studio C++ Build Tools and compile the production SPI implementation against a fake FPGA peer. They exercise the Feather configuration with both depths, legacy receivers, quad-capability fallback, unchanged payloads, FIFO backpressure, CRC mismatch, missing replies, bad sync, and receiver stalls. The receiver patch was checked against the upstream source; a Vitis build and end-to-end hardware verification are still required.
+
+## Cloudflare deployment
+
+The Cloudflare build serves the live camera page and a WebSocket relay for one ESP32 and one browser. The ESP32 joins an internet-connected Wi-Fi network and opens an outbound connection to Cloudflare. The browser sends one 320 × 320 RGB565 frame at a time and waits for its matching FPGA receipt. The ESP32-hosted LittleFS build still offers photo uploads as well as video.
+
+### Deploy the `prod` branch
+
+1. In Cloudflare **Workers & Pages → Create application → Continue with GitHub**, select this uploader repository. Use `prod` as the production branch, `esp32-image-uploader` as the Worker name, and leave the root directory at the repository root. Use Node.js 22.12+ for the build.
+2. Set the build command to `npm ci --prefix web && npm run build:cloud --prefix web`. Set the deploy command to `npm run deploy:cloud --prefix web`. These use the checked-in [Wrangler configuration](wrangler.jsonc) to deploy the page and Durable Object together.
+3. Add two separate Worker **secrets**, `CAMERA_TOKEN` and `DEVICE_TOKEN`, each a 64-character lowercase hex string. Run `node -p "require('node:crypto').randomBytes(32).toString('hex')"` twice to generate them. Enter the camera token in the phone's **Camera access key** field. The device token is for firmware configuration.
+4. In the Worker's **Settings → Domains & Routes**, add a **Custom Domain** such as `camera.example.com`. You can also test using the Worker's `workers.dev` hostname. The phone page and ESP32 connection use the same hostname.
+
+### Configure the ESP32
+
+1. Configure station Wi-Fi and Cloudflare in the same Git-ignored `include/secrets.h`. Use `include/secrets.example.h` as a template. Set `CLOUD_URL` to `wss://camera.example.com/api/device`, set `CLOUD_DEVICE_TOKEN` to the Worker `DEVICE_TOKEN`, and set `CLOUD_ROOT_CA` to the PEM root CA that validates the certificate served at that hostname. Use the root from the issuing CA's repository. Check the live certificate chain because the issuer can vary by hostname. Uncomment `#define ESP32_CLOUD_CAMERA_ENABLED 1` once configured. The ESP32 synchronizes its clock using NTP before opening the TLS connection.
+2. Rebuild and upload the firmware for your board. With the current `ddr2_test` MicroBlaze app running, check for `[cloud] connected` in the ESP32's 115200-baud serial log. From a phone on cellular, open the HTTPS hostname, enter the camera access key, and select **Start video**. Check that a prediction appears and the FPGA LCD follows the camera.
+
+For a local Cloudflare bundle check, run `npm run build:cloud --prefix web` followed by `npm run deploy:cloud --prefix web -- --dry-run`.
+
+### WebRTC compatibility
+
+Espressif's [ESP32-S3 peer demo](https://github.com/espressif/esp-webrtc-solution/tree/main/solutions/peer_demo) demonstrates a data channel on ESP-IDF 5.4. This project currently builds with Arduino-ESP32 2.0.17 on ESP-IDF 4.4. A direct phone-to-ESP32 connection needs a separate newer firmware target, browser-to-device signaling, and ICE with a TURN fallback. The first hardware check should exchange a short message with a phone on cellular, then receive a 204,800-byte RGB565 frame into PSRAM using bounded chunks before handing it to the existing SPI driver.

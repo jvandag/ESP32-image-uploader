@@ -2,6 +2,7 @@
   // This component owns the editing workflow and HTTP lifecycle. image.js owns
   // the pixel math, while the ESP32 owns SPI delivery and receipt verification.
   import { onMount } from 'svelte';
+  import LiveVideo from './LiveVideo.svelte';
   import { MAX_FILE_BYTES, cropRectangle, prepareImage, validateDimensions } from './image.js';
 
   // These IDs are protocol values, not UI positions. Keep them synchronized
@@ -15,11 +16,14 @@
   let width = $state(0), height = $state(0), side = $state(320);
   let jpeg = $state(false), quality = $state(95), jpegAvailable = $state(false);
   let preparing = $state(false);
+  const hosted = import.meta.env.MODE === 'cloud';
+  let inputMode = $state(hosted ? 'video' : 'photo');
   let x = $state(50), y = $state(50), depth = $state(16), animal = $state(1);
   // cropped selects edit vs preview mode; prepared holds {bytes,preview}.
   // loading covers local file decode; busy covers upload plus the SPI receipt.
   let cropped = $state(false), prepared = $state(null), busy = $state(false), loading = $state(false);
   let error = $state(''), message = $state(''), progress = $state(0), device = $state('Checking device…');
+  let lastPhotoClass = $state('');
   // Incrementing this token prevents an older asynchronous decode from winning
   // if another selection is started before it finishes.
   let generation = 0;
@@ -59,6 +63,7 @@
   });
 
   onMount(() => {
+    if (hosted) return;
     // A one-time, best-effort status probe. Failure does not disable local
     // editing: users can crop offline and connect to the ESP32 before Submit.
     const controller = new AbortController();
@@ -139,9 +144,10 @@
         // An HTTP response can still represent failure. Only the explicit
         // successful device result reports that the FPGA's count/CRC matched.
         if (request.status !== 200 || !result.ok) throw new Error(result.error || 'The device could not forward the image.');
+        lastPhotoClass = result.classification ?? 'Unavailable';
         const elapsed = performance.now() - started;
         const spiTime = Number.isFinite(result.spiPayloadMs) ? ` SPI payload: ${result.spiPayloadMs.toFixed(1)} ms.` : '';
-        message = `Image received by the FPGA in ${elapsed.toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.${spiTime}`;
+        message = `FPGA responded in ${elapsed.toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.${spiTime}`;
       } catch (e) { error = e.message || 'Unexpected response from the ESP32.'; }
     };
     request.onerror = () => { busy = false; error = 'Connection lost. Reconnect to the ESP32 and try again.'; };
@@ -159,14 +165,25 @@
 <main>
   <header>
     <div class="brand"><span class="mark" aria-hidden="true">◈</span> FIELD / IMAGE LINK</div>
-    <p class="connection">{device}</p>
+    {#if !hosted}<p class="connection">{device}</p>{/if}
   </header>
   <section class="intro">
     <p class="eyebrow">ESP32 ANIMAL CLASSIFIER</p>
-    <h1>A photo, ready<br />for the next step.</h1>
-    <p>Choose a bird, cat, dog, or horse. Frame your image, choose its upload format, and send it to your device.</p>
+    <h1>Animal classifier</h1>
+    <p>{hosted ? 'Send live video to the FPGA.' : 'Upload a photo or send live video to the FPGA.'}</p>
   </section>
 
+  {#if !hosted}<fieldset class="input-modes" disabled={busy}>
+    <legend>Input mode</legend>
+    <div class="animals">
+      <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Upload picture</label>
+      <label class:chosen={inputMode === 'video'}><input type="radio" name="input-mode" value="video" bind:group={inputMode} />Video mode</label>
+    </div>
+  </fieldset>{/if}
+
+  {#if inputMode === 'video'}
+    <LiveVideo {hosted} />
+  {:else}
   <div class="workspace">
     <!-- The left panel follows three states: choose a file, adjust the square,
          then preview/submit. Disabled controls prevent mutation during upload. -->
@@ -232,6 +249,7 @@
         {#if busy}<p class="status">{progress < 100 ? `Uploading… ${progress}%` : 'Upload complete. Sending over SPI and checking receipt…'}</p><progress value={progress} max="100" aria-label="Upload progress"></progress>{/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         {#if message}<p class="success">{message}</p>{/if}
+        {#if lastPhotoClass}<p class="status">Last submitted photo <strong class="prediction">{lastPhotoClass}</strong></p>{/if}
       </div>
     </section>
 
@@ -261,5 +279,17 @@
       <div class="preview-footer"><span>PROCESSED IN YOUR BROWSER</span><span>320 × 320 PX OUTPUT</span></div>
     </section>
   </div>
+  {/if}
   <footer>Browser → HTTP upload → ESP32 → SPI → FPGA</footer>
 </main>
+
+<style>
+  .input-modes {
+    max-width: 360px;
+    margin: 0 0 24px;
+  }
+
+  .input-modes .animals {
+    grid-template-columns: repeat(2, 1fr);
+  }
+</style>

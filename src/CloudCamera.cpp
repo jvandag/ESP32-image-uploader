@@ -1,0 +1,154 @@
+#include "CloudCamera.h"
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
+#if defined(ESP32_CLOUD_CAMERA_ENABLED) && ESP32_CLOUD_CAMERA_ENABLED
+#include "SpiLink.h"
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_heap_caps.h>
+#include <esp_websocket_client.h>
+#include <freertos/semphr.h>
+#include <time.h>
+
+namespace {
+constexpr size_t IdBytes = 4;
+constexpr size_t PixelBytes = 320 * 320 * 2;
+constexpr size_t FrameBytes = IdBytes + PixelBytes;
+esp_websocket_client_handle_t client;
+SemaphoreHandle_t mutex;
+uint8_t* frame;
+size_t received;
+bool pending, processing, disconnected;
+String authorization;
+
+void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
+  if (event == WEBSOCKET_EVENT_CONNECTED || event == WEBSOCKET_EVENT_DISCONNECTED ||
+      event == WEBSOCKET_EVENT_CLOSED) {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    disconnected = event != WEBSOCKET_EVENT_CONNECTED;
+    received = 0;
+    pending = false;
+    xSemaphoreGive(mutex);
+    Serial.println(event == WEBSOCKET_EVENT_CONNECTED ? "[cloud] connected" : "[cloud] disconnected");
+    return;
+  }
+  if (event != WEBSOCKET_EVENT_DATA) return;
+  const auto& part = *static_cast<const esp_websocket_event_data_t*>(payload);
+  if (part.op_code != 2 || part.payload_len != static_cast<int>(FrameBytes) || part.payload_offset < 0 ||
+      part.data_len <= 0 || part.data_len > part.payload_len - part.payload_offset) return;
+
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  if (!pending && !processing) {
+    const auto offset = static_cast<size_t>(part.payload_offset);
+    if (offset == 0) received = 0;
+    if (offset == received) {
+      memcpy(frame + offset, part.data_ptr, part.data_len);
+      received += part.data_len;
+      pending = received == FrameBytes;
+    }
+  }
+  xSemaphoreGive(mutex);
+}
+
+uint8_t classId(const char* classification) {
+  constexpr const char* names[] = {"bird", "cat", "dog", "horse"};
+  if (classification) {
+    for (uint8_t index = 0; index < 4; ++index) {
+      if (strcmp(classification, names[index]) == 0) return index;
+    }
+  }
+  return 0xff;
+}
+}
+
+void startCloudCamera() {
+  if (strncmp(secrets::CLOUD_URL, "wss://", 6) != 0 || strlen(secrets::CLOUD_DEVICE_TOKEN) != 64 ||
+      !strlen(secrets::CLOUD_ROOT_CA)) {
+    Serial.println("[cloud] Configure a wss URL, device token and root CA.");
+    return;
+  }
+  // Require an accurate clock before attempting TLS certificate validation.
+  configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
+  mutex = xSemaphoreCreateMutex();
+  frame = static_cast<uint8_t*>(heap_caps_malloc(FrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!mutex || !frame) {
+    if (mutex) vSemaphoreDelete(mutex);
+    free(frame);
+    mutex = nullptr;
+    frame = nullptr;
+    Serial.println("[cloud] Could not allocate the video buffer in PSRAM.");
+  }
+}
+
+void serviceCloudCamera(SpiLink& link, bool spiReady) {
+  if (!frame) return;
+  static uint32_t nextAttempt;
+  if (!client) {
+    if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1735689600) return;
+    if (nextAttempt && static_cast<int32_t>(millis() - nextAttempt) < 0) return;
+    nextAttempt = millis() + 10000;
+    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\n";
+    esp_websocket_client_config_t config{};
+    config.uri = secrets::CLOUD_URL;
+    config.headers = authorization.c_str();
+    config.cert_pem = secrets::CLOUD_ROOT_CA;
+    config.buffer_size = 4096;
+    config.task_stack = 6144;
+    config.disable_auto_reconnect = true;
+    disconnected = false;
+    client = esp_websocket_client_init(&config);
+    if (!client) return;
+    if (esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, onSocketEvent, nullptr) != ESP_OK ||
+        esp_websocket_client_start(client) != ESP_OK) {
+      esp_websocket_client_destroy(client);
+      client = nullptr;
+      Serial.println("[cloud] Could not start the WebSocket client.");
+    }
+    return;
+  }
+
+  uint8_t receipt[7]{};
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  if (disconnected) {
+    xSemaphoreGive(mutex);
+    esp_websocket_client_destroy(client);
+    client = nullptr;
+    nextAttempt = millis() + 2000;
+    return;
+  }
+  if (!pending) { xSemaphoreGive(mutex); return; }
+  pending = false;
+  processing = true;
+  memcpy(receipt, frame, IdBytes);
+  xSemaphoreGive(mutex);
+
+  // SPI stays on the Arduino loop, alongside the existing HTTP upload handler.
+  String error;
+  uint32_t payloadUs = 0;
+  const bool ok = spiReady && link.sendImage(frame + IdBytes, PixelBytes, 16, SpiLink::kVideoLabel, error, payloadUs);
+  if (!ok) Serial.printf("[cloud] FPGA delivery failed: %s\n", spiReady ? error.c_str() : "SPI unavailable");
+  const int displayed = ok ? link.displayedVideoCount() : -1;
+  receipt[4] = ok ? (displayed >= 0 ? 3 : 1) : 0;
+  receipt[5] = ok ? classId(link.classification()) : 0xff;
+  receipt[6] = displayed >= 0 ? displayed : 0;
+
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const bool current = !disconnected;
+  processing = false;
+  xSemaphoreGive(mutex);
+  if (current && esp_websocket_client_is_connected(client) &&
+      esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(receipt), sizeof(receipt), pdMS_TO_TICKS(1000)) != static_cast<int>(sizeof(receipt))) {
+    // Close the failed session so the relay can release the in-flight frame.
+    esp_websocket_client_stop(client);
+    esp_websocket_client_destroy(client);
+    client = nullptr;
+    nextAttempt = millis() + 2000;
+  }
+}
+#else
+void startCloudCamera() {}
+void serviceCloudCamera(SpiLink&, bool) {}
+#endif

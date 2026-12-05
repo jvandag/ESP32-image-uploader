@@ -20,7 +20,7 @@ async function upload(page, width, height, color = 'rgb(19, 37, 71)') {
 test.beforeEach(async ({ page }) => {
   // Intercept before navigation so the onMount status check never requires
   // physical hardware. Tests add their own upload responses where needed.
-  await page.route('**/api/status', route => route.fulfill({ json: { fpgaReady: true, jpegUpload: true } }));
+  await page.route('**/api/status', route => route.fulfill({ json: { fpgaReady: true, jpegUpload: true, videoDisplayed: 255 } }));
   await page.goto('/');
 });
 
@@ -32,6 +32,70 @@ test('rejects either dimension below 320', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Use this crop' })).toHaveCount(0);
   await upload(page, 319, 800);
   await expect(page.getByRole('alert')).toContainText('at least 320');
+});
+
+test('video sends after acceptance and counts LCD completions separately across rollover', async ({ page }) => {
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 480;
+    const context = canvas.getContext('2d');
+    window.testCamera = canvas.captureStream(30);
+    let shade = 0;
+    function draw() {
+      context.fillStyle = `rgb(${shade++ % 256}, 37, 71)`;
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      if (window.testCamera.active) requestAnimationFrame(draw);
+    }
+    draw();
+    navigator.mediaDevices.getUserMedia = async () => window.testCamera;
+  });
+
+  let requests = 0;
+  let releaseFirst;
+  const firstReceipt = new Promise(resolve => { releaseFirst = resolve; });
+  let releaseSecond;
+  const secondReceipt = new Promise(resolve => { releaseSecond = resolve; });
+  let releaseThird;
+  const thirdReceipt = new Promise(resolve => { releaseThird = resolve; });
+  await page.route('**/api/image?**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    expect(url.searchParams.get('mode')).toBe('video');
+    expect(url.searchParams.get('depth')).toBe('16');
+    const body = request.postDataBuffer();
+    const boundary = request.headers()['content-type'].split('boundary=')[1];
+    const start = body.indexOf('\r\n\r\n') + 4;
+    const end = body.indexOf(Buffer.from(`\r\n--${boundary}`), start);
+    expect(end - start).toBe(320 * 320 * 2);
+    const frame = ++requests;
+    if (frame === 1) await firstReceipt;
+    if (frame === 2) await secondReceipt;
+    if (frame === 3) await thirdReceipt;
+    await route.fulfill({ json: { ok: true, spiBytes: 204800, crcVerified: true, videoDisplayed: frame < 3 ? 255 : 0,
+      classification: frame === 1 ? 'bird' : 'cat' } });
+  });
+
+  await page.getByText('Video mode', { exact: true }).click();
+  await page.getByRole('button', { name: 'Start video' }).click();
+  await expect.poll(() => requests).toBe(1);
+  // Keep the receipt pending while fresh camera frames become available.
+  await page.waitForTimeout(300);
+  expect(requests).toBe(1);
+  releaseFirst();
+  await expect.poll(() => requests).toBeGreaterThan(1);
+  await expect(page.getByText(/LCD displayed 0/)).toBeVisible();
+  await expect(page.getByText(/Latest frame/)).toContainText('bird');
+  releaseSecond();
+  await expect.poll(() => requests).toBe(3);
+  await expect(page.getByText(/FPGA accepted 2/)).toBeVisible();
+  await expect(page.getByText(/Latest frame/)).toContainText('cat');
+  await expect(page.getByText(/LCD displayed 0/)).toBeVisible();
+  releaseThird();
+  await expect(page.getByText(/LCD displayed 1/)).toBeVisible();
+  await page.getByText('Upload picture', { exact: true }).click();
+  expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('ended');
+  await expect(page.locator('input[type=file]')).toBeVisible();
 });
 
 for (const depth of [16, 24]) {
@@ -52,7 +116,7 @@ for (const depth of [16, 24]) {
       const boundary = request.headers()['content-type'].split('boundary=')[1];
       const end = body.indexOf(Buffer.from(`\r\n--${boundary}`), headerEnd);
       payload = { bytes: body.subarray(headerEnd, end), url: request.url() };
-      await route.fulfill({ json: { ok: true, spiBytes: 320 * 320 * (depth / 8), crcVerified: true } });
+      await route.fulfill({ json: { ok: true, spiBytes: 320 * 320 * (depth / 8), crcVerified: true, classification: 'dog' } });
       // This simulates the device's verified receipt; it does not emulate SPI.
     });
     await upload(page, 480, 1000);
@@ -73,6 +137,7 @@ for (const depth of [16, 24]) {
     await page.getByText('Horse', { exact: true }).click();
     await page.getByRole('button', { name: 'Submit image' }).click();
     await expect(page.locator('.success')).toContainText('verified by CRC-32');
+    await expect(page.getByText(/Last submitted photo/)).toContainText('dog');
     expect(payload.url).toContain(`depth=${depth}&animal=3`);
     expect(payload.bytes.length).toBe(320 * 320 * depth / 8);
     // The known [19,37,71] source packs to 0x1128 at RGB565 precision, or the
@@ -144,7 +209,7 @@ test('uploads baseline 4:2:0 JPEG with the selected quality and shows delivery t
       expect(Math.abs(sample[channel] - expected)).toBeLessThan(15);
     }
     await page.getByRole('button', { name: 'Submit image' }).click();
-    await expect(page.locator('.success')).toContainText(/FPGA in [\d.]+ ms/);
+    await expect(page.locator('.success')).toContainText(/FPGA responded in [\d.]+ ms/);
     await expect(page.locator('.success')).toContainText('SPI payload: 5.4 ms.');
   }
   const quantizers = [];

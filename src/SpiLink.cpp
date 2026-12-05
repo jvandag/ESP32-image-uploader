@@ -21,7 +21,9 @@ constexpr size_t kMinChunk = 512;
 // Quad write command (CMD.QUAD | CMD.WRITE) and the FPGA's "quad welcome"
 // user-status bit (set by the FPGA app while SW6 is down).
 constexpr uint8_t kCmdQuadWrite = 0x81;
-constexpr uint16_t kStatusQuad = 0x0010, kStatusJpeg = 0x0020;
+constexpr uint16_t kStatusQuad = 0x0010, kStatusJpeg = 0x0020, kStatusVideo = 0x0040;
+constexpr uint16_t kStatusPipeline = 0x0080;
+constexpr uint8_t kVideoDepth = 0x80;
 constexpr bool kQuadPins = (FPGA_PIN_IO2 >= 0) && (FPGA_PIN_IO3 >= 0);
 
 // Ethernet / zlib CRC-32, matching the reference receiver.
@@ -147,6 +149,8 @@ bool SpiLink::exchange(uint8_t command, uint32_t mailbox, const uint8_t* data, s
 // not a guarantee the peer will immediately consume a future mailbox.
 bool SpiLink::ready() { return exchange(0) && (user_ & 1) && !(user_ & 4); }
 
+int SpiLink::displayedVideoCount() const { return (user_ & kStatusPipeline) ? user_ >> 8 : -1; }
+
 bool SpiLink::waitUser(uint16_t mask, uint16_t value, uint32_t timeout) {
   const uint32_t start = millis();
   do {
@@ -174,14 +178,25 @@ bool SpiLink::readReplies() {
       if (c == '\n') {
         Serial.println(line_);
         unsigned int index = 0, count = 0, crc = 0;
-        // IMAGE is the delivery receipt. CLASS and startup text are logged but
-        // do not determine HTTP success. Ignore receipts for other image IDs.
+        // Match both the delivery receipt and prediction to this frame's ID.
         if (sscanf(line_.c_str(), "IMAGE %u %u bytes crc32=%x", &index, &count, &crc) == 3 && index == activeIndex_) {
           receipt_ = true;
           receiptValid_ = count == expectedBytes_ && crc == expectedCrc_;
         }
-        if (sscanf(line_.c_str(), "JPEG ERROR %u", &index) == 1 && index == activeIndex_) {
-          jpegRejected_ = true;
+        char label[16];
+        if (sscanf(line_.c_str(), "CLASS %u %15s", &index, label) == 2 && index == activeIndex_) {
+          for (const char* name : {"bird", "cat", "dog", "horse"}) {
+            if (strcmp(label, name) == 0) {
+              classification_ = name;
+              classificationReceived_ = true;
+              break;
+            }
+          }
+          if (strcmp(label, "unavailable") == 0) classificationReceived_ = true;
+        }
+        if ((sscanf(line_.c_str(), "JPEG ERROR %u", &index) == 1 ||
+             sscanf(line_.c_str(), "VIDEO ERROR %u", &index) == 1) && index == activeIndex_) {
+          frameRejected_ = true;
         }
         line_ = "";
       } else if (c != '\r') {
@@ -314,17 +329,26 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
     error = "This FPGA receiver does not support JPEG uploads.";
     return false;
   }
+  const bool video = !jpeg && depth == 16 && animal == kVideoLabel;
+  if (video && !(user_ & kStatusVideo)) {
+    error = "Update the FPGA image application to support video mode.";
+    return false;
+  }
+  const bool pipeline = video && (user_ & kStatusPipeline);
   drain();
   // Clear old text/receipt state and calculate the expected checksum before
   // starting the peer's image timeout. Pixels remain owned by the HTTP caller.
   activeIndex_ = nextIndex_++;
   expectedBytes_ = size;
   expectedCrc_ = crc32(data, size);
-  receipt_ = receiptValid_ = jpegRejected_ = false;
+  receipt_ = receiptValid_ = frameRejected_ = false;
+  classificationReceived_ = false;
+  classification_ = nullptr;
   // Low byte 0 retains the original RGB565 protocol; 24 selects RGB888.
   // 0x02IILLDD = command, image index, expected class, depth selector. Decimal
   // 24 occupies DD as 0x18; the legacy selector is zero rather than decimal 16.
-  const uint32_t mailbox = (jpeg ? 0x03000000u : 0x02000000u) | (uint32_t(activeIndex_) << 16) | (uint32_t(animal) << 8) | (depth == 24 ? 24u : 0u);
+  const uint8_t selector = pipeline ? kVideoDepth : depth == 24 ? 24 : 0;
+  const uint32_t mailbox = (jpeg ? 0x03000000u : 0x02000000u) | (uint32_t(activeIndex_) << 16) | (uint32_t(animal) << 8) | selector;
   if (!exchange(4, mailbox) || !waitUser(4, 4, 15000)) {
     // Allow the FPGA to finish a previous classification/result display, then
     // wait for IMAGE before clocking the first pixel payload.
@@ -346,16 +370,35 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
     }
   }
   if (!sendPayload(data, size, quad, error, payloadUs)) return false;
+  if (pipeline) {
+    const uint8_t trailer[] = {
+      static_cast<uint8_t>(expectedCrc_), static_cast<uint8_t>(expectedCrc_ >> 8),
+      static_cast<uint8_t>(expectedCrc_ >> 16), static_cast<uint8_t>(expectedCrc_ >> 24),
+    };
+    uint32_t trailerUs = 0;
+    if (!sendPayload(trailer, sizeof(trailer), quad, error, trailerUs)) return false;
+  }
 
   const uint32_t replyStart = millis();
   // Clock the reverse channel until IMAGE arrives. A completed local WRITE
   // only proves transmission; matching count/CRC proves the peer received it.
-  while (!receipt_ && !jpegRejected_ && millis() - replyStart < (jpeg ? 15000U : 5000U)) {
+  while (!receipt_ && !frameRejected_ && millis() - replyStart < (jpeg ? 15000U : 5000U)) {
     if (!exchange(0) || !readReplies()) { error = "SPI reply read failed."; return false; }
     delay(1);
   }
-  if (jpeg && jpegRejected_) { error = "FPGA rejected the JPEG frame."; return false; }
+  if (frameRejected_) {
+    error = jpeg ? "FPGA rejected the JPEG frame." : "FPGA could not process the video frame.";
+    return false;
+  }
   if (!receipt_) { error = "No IMAGE receipt from FPGA. Delivery could not be verified."; return false; }
   if (!receiptValid_) { error = "FPGA receipt failed its byte count or CRC-32 check."; return false; }
+  // Video includes CLASS before IMAGE. Photos can report CLASS after IMAGE
+  // while the CNN and LCD are still working. Delivery still succeeds if an
+  // older app omits the prediction or the CNN cannot classify this photo.
+  const uint32_t classStart = millis();
+  while (!video && !classificationReceived_ && millis() - classStart < 3500U) {
+    if (!exchange(0) || !readReplies()) break;
+    if (!classificationReceived_) delay(1);
+  }
   return true;
 }

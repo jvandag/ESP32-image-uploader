@@ -36,11 +36,15 @@ constexpr size_t kMaxJpegBytes = 320 * 320 * 3;
 
 class SpiLink {
  public:
+  static constexpr uint8_t kVideoLabel = 0xff;
   // Call once at boot. Allocates reusable DMA buffers and configures SPI2.
   // A true result means the local driver is initialized, not that an FPGA replied.
   bool begin();
   // Poll the peer and report READY with no active IMAGE receive in progress.
   bool ready();
+  // LCD completion counter from the last status header, or -1 on older FPGA apps.
+  int displayedVideoCount() const;
+  const char* classification() const { return classification_; }
   // pixels must point to a full 320x320 raw frame for the supplied depth (16/24).
   // The caller owns it and must keep it alive until this blocking call returns.
   // animal is the expected class ID, not a classification inferred here.
@@ -93,7 +97,9 @@ class SpiLink {
   size_t expectedBytes_ = 0;
   // Receiving a receipt and verifying it are separate: a bad CRC still counts
   // as a received reply, but sendImage must return false for that transfer.
-  bool receipt_ = false, receiptValid_ = false, jpegRejected_ = false;
+  bool receipt_ = false, receiptValid_ = false, frameRejected_ = false;
+  bool classificationReceived_ = false;
+  const char* classification_ = nullptr;
   String line_;
   // line_ persists between polls and is capped while parsing to bound RAM use.
 };

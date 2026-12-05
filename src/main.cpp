@@ -17,6 +17,7 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include "esp_heap_caps.h"
+#include "CloudCamera.h"
 #include "SpiLink.h"
 
 // A private, Git-ignored header can override Wi-Fi defaults. The example header
@@ -80,14 +81,17 @@ void receiveUpload() {
     uploadError = "";
     const String depth = server.arg("depth"), animal = server.arg("animal");
     const String format = server.arg("format");
+    const String mode = server.arg("mode");
+    const bool video = mode == "video";
     uploadJpeg = format == "jpeg";
     // Compare full strings before toInt(): permissive numeric parsing alone
     // could turn an invalid value such as "16junk" into a seemingly valid 16.
-    if ((!uploadJpeg && (format.length() || (depth != "16" && depth != "24"))) ||
-        (animal != "0" && animal != "1" && animal != "2" && animal != "3") || upload.name != "image") {
-      failUpload("Expected a JPEG or raw image with animal=0..3 and an image file field."); return;
+    const bool photo = mode.isEmpty() && (animal == "0" || animal == "1" || animal == "2" || animal == "3") &&
+                       (uploadJpeg || (format.isEmpty() && (depth == "16" || depth == "24")));
+    if (!(photo || (video && depth == "16" && format.isEmpty() && animal.isEmpty())) || upload.name != "image") {
+      failUpload("Send a photo with animal=0..3 or an RGB565 frame with mode=video."); return;
     }
-    uploadDepth = depth.toInt(); uploadAnimal = animal.toInt();
+    uploadDepth = depth.toInt(); uploadAnimal = video ? SpiLink::kVideoLabel : animal.toInt();
     if (uploadJpeg) {
       const String length = server.arg("bytes");
       const long bytes = length.toInt();
@@ -146,6 +150,7 @@ void finishUpload() {
   if (!spiReady) { respondError(503, "SPI initialization failed."); releaseUpload(); return; }
   // Both upload formats pass through unchanged; image work stays in the browser.
   const size_t spiBytes = expectedBytes;
+  const bool video = uploadAnimal == SpiLink::kVideoLabel;
   String error;
   // sendImage verifies capability, performs FIFO-controlled transmission, and
   // compares the FPGA's receipt CRC/count. A successful HTTP upload alone is
@@ -170,6 +175,10 @@ void finishUpload() {
   // 502 = the downstream FPGA operation failed. Only verified delivery is 200.
   if (ok) {
     String response = String("{\"ok\":true,\"spiBytes\":") + spiBytes + ",\"crcVerified\":true";
+    const char* classification = fpgaLink.classification();
+    if (classification) response += String(",\"classification\":\"") + classification + "\"";
+    else response += ",\"classification\":null";
+    if (video) response += String(",\"videoDisplayed\":") + fpgaLink.displayedVideoCount();
     if (!uploadJpeg) response += String(",\"spiDepth\":") + uploadDepth;
     response += String(",\"httpReceiveMs\":") + String(rxMs, 3) + ",\"spiPayloadMs\":" + String(payloadMs, 3)
                 + ",\"spiDeliveryMs\":" + String(spiMs, 3) + ",\"espTotalMs\":" + String(totalMs, 3) + "}";
@@ -214,11 +223,13 @@ void setup() {
   spiReady = fpgaLink.begin();
   Serial.printf("PSRAM: %u bytes; SPI initialized: %s\n", ESP.getPsramSize(), spiReady ? "yes" : "no");
   connectNetwork();
+  startCloudCamera();
   // The small status endpoint lets the web UI show reachability without an
   // upload. fpgaReady requires a valid SPI reply and an idle READY status.
   server.on("/api/status", HTTP_GET, [] {
     const bool ready = spiReady && fpgaLink.ready();
-    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true}");
+    const int displayed = ready ? fpgaLink.displayedVideoCount() : -1;
+    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true,\"videoDisplayed\":" + displayed + "}");
   });
   server.on("/api/image", HTTP_POST, finishUpload, receiveUpload);
   // WebServer's final-handler/upload-callback overload connects the two stages:
@@ -244,9 +255,10 @@ void loop() {
   // WebServer parses the whole request synchronously. Any buffer left here
   // belongs to a malformed/abandoned request whose final handler did not run.
   if (uploadStarted) { releaseUpload(); uploadError = ""; }
+  serviceCloudCamera(fpgaLink, spiReady);
   static uint32_t lastPoll = 0;
   // The ESP32 is the SPI master: even FPGA replies require us to supply clocks.
-  // Drain late CLASS messages here after the IMAGE receipt/HTTP response has
+  // Drain late replies here after the IMAGE receipt/HTTP response has
   // finished. ATTN wiring is unnecessary because this polls every 50 ms.
   if (spiReady && millis() - lastPoll > 50) { fpgaLink.drain(); lastPoll = millis(); }
   delay(1);
