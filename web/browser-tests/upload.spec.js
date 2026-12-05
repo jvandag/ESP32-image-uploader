@@ -259,6 +259,34 @@ test('landscape crop respects its minimum and can be adjusted after preview', as
   await expect(page.locator('.crop-stage')).toBeVisible();
 });
 
+test('dragging the crop box keeps both position sliders in sync', async ({ page }, testInfo) => {
+  await upload(page, 640, 480);
+  await page.locator('#size').fill('320');
+  const stage = page.locator('.crop-stage');
+  await stage.scrollIntoViewIfNeeded();
+  const bounds = await stage.boundingBox();
+  const start = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+  const end = { x: start.x + bounds.width * 0.4, y: start.y - bounds.height * 0.25 };
+
+  if (testInfo.project.name === 'mobile') {
+    const touch = await page.context().newCDPSession(page);
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [end] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await touch.detach();
+  } else {
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(end.x, end.y);
+    await page.mouse.up();
+  }
+
+  await expect(page.locator('#horizontal')).toHaveValue('100');
+  await expect(page.locator('#vertical')).toHaveValue('0');
+  await expect(page.locator('.crop-box')).not.toHaveClass(/panning/);
+  await expect(page.locator('#size')).toHaveValue('320');
+});
+
 test('device failures do not show success and allow retry', async ({ page }) => {
   // HTTP onload still fires for status 502. The UI must recognize the JSON
   // failure, avoid claiming delivery, and clear busy so retry remains possible.

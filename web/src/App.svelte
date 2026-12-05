@@ -35,6 +35,37 @@
   // $derived recalculates only from its reactive dependencies. Avoid invoking
   // the dimension validator before a valid image has supplied width/height.
   const crop = $derived(width >= 320 ? cropRectangle(width, height, side, x, y) : null);
+  const canPan = $derived(crop && !busy && !loading && (crop.size < width || crop.size < height));
+  let pan = $state(null);
+
+  function startPan(event) {
+    if (!canPan || !event.isPrimary || event.button !== 0) return;
+    const stage = event.currentTarget.parentElement.getBoundingClientRect();
+    pan = {
+      id: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      x,
+      y,
+      travelX: stage.width * (width - crop.size) / width,
+      travelY: stage.height * (height - crop.size) / height,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function movePan(event) {
+    if (!canPan || pan?.id !== event.pointerId) return;
+    if (pan.travelX > 0) x = panPosition(pan.x, event.clientX - pan.clientX, pan.travelX);
+    if (pan.travelY > 0) y = panPosition(pan.y, event.clientY - pan.clientY, pan.travelY);
+  }
+
+  function panPosition(start, delta, travel) {
+    return Math.round(Math.max(0, Math.min(100, start + 100 * delta / travel)) * 10) / 10;
+  }
+
+  function endPan(event) {
+    if (pan?.id === event.pointerId) pan = null;
+  }
 
   $effect(() => {
     prepared = null;
@@ -324,7 +355,7 @@
 
     <section class="panel preview" aria-label="Image preview">
       <!-- Preview mode shows the small, encoded-then-decoded output. Edit mode
-           shows the original image with a purely visual crop overlay. -->
+           shows the original image with an editable crop overlay. -->
       <div class="preview-heading"><h2>{cropped ? 'Ready to send' : 'Find your frame'}</h2><span class="badge">{cropped ? '320 × 320' : '1 : 1 CROP'}</span></div>
       {#if image && crop}
         {#if cropped && prepared}
@@ -335,12 +366,26 @@
                a proportional max-width. Overlay percentages then stay aligned
                even for a tall portrait in a narrow mobile panel. -->
           <div class="crop-stage" style:aspect-ratio={`${width} / ${height}`} style:max-width={`min(100%, ${500 * width / height}px)`}>
-            <img src={source} alt="Original upload with a square crop outline" />
-            <div class="crop-box" style:left={`${crop.x / width * 100}%`} style:top={`${crop.y / height * 100}%`} style:width={`${crop.size / width * 100}%`} style:height={`${crop.size / height * 100}%`}><span></span></div>
+            <img src={source} alt="Original upload with a square crop outline" draggable="false" />
+            <div
+              class="crop-box"
+              class:pannable={canPan}
+              class:panning={pan !== null}
+              aria-hidden="true"
+              onpointerdown={startPan}
+              onpointermove={movePan}
+              onpointerup={endPan}
+              onpointercancel={endPan}
+              onlostpointercapture={endPan}
+              style:left={`${crop.x / width * 100}%`}
+              style:top={`${crop.y / height * 100}%`}
+              style:width={`${crop.size / width * 100}%`}
+              style:height={`${crop.size / height * 100}%`}
+            ></div>
             <!-- The overlay does not crop the source DOM image; the identical
                  pixel rectangle is passed to canvas when the crop is confirmed. -->
           </div>
-          <p class="caption">{filename} · {width} × {height} px<br />Use the sliders to position and size your crop.</p>
+          <p class="caption">{filename} · {width} × {height} px<br />Drag the crop box to move it, or use the sliders to position and resize it.</p>
         {/if}
       {:else}
         <div class="empty"><div class="frame" aria-hidden="true">◈</div><h3>Room for your subject.</h3><p>Your photo and square crop preview<br />will appear here.</p></div>

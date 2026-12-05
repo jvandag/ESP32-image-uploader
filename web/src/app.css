@@ -396,14 +396,24 @@ input[type=range] {
 }
 
 /* A bright square border marks the source rectangle. A very large translucent box
-   shadow darkens everything outside it; parent overflow clips the shadow. The overlay
-   ignores pointer events because editing is performed by the accessible sliders. */
+   shadow darkens everything outside it; parent overflow clips the shadow. */
 
 .crop-box {
   position: absolute;
   border: 2px solid #a0ffe3;
   box-shadow: 0 0 0 2000px #0009;
   pointer-events: none;
+}
+
+.crop-box.pannable {
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.crop-box.panning {
+  cursor: grabbing;
 }
 
 /* Pseudo-elements draw a rule-of-thirds guide at 1/3 and 2/3 of each axis.
