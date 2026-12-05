@@ -26,6 +26,7 @@
   let lastFrameClass = $state('');
   let timing = $state(null);
   let jpeg = $state(true);
+  let rgbOnly = $state(false);
   let quality = $state(95);
 
   function disconnect(errorMessage) {
@@ -62,6 +63,7 @@
     frames = acceptedFps = displayed = displayedFps = 0;
     lastFrameClass = '';
     timing = null;
+    rgbOnly = false;
     hasDisplayCounter = false;
 
     try {
@@ -151,7 +153,7 @@
           context.drawImage(video, (width - side) / 2, (height - side) / 2, side, side,
             0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
           const frame = context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
-          const compressed = jpeg;
+          const compressed = jpeg && !rgbOnly;
           const frameQuality = quality;
           let body;
           if (compressed) {
@@ -180,6 +182,11 @@
           }
           if (signal.aborted) return;
           timing = { ...(result?.timing ?? { ...result, totalMs: performance.now() - frameStarted }), compressionMs };
+          if (compressed && !result?.ok && result?.code === 'jpeg-video-unsupported') {
+            rgbOnly = true;
+            void sendFrame();
+            return;
+          }
           if (!result?.ok) {
             throw new Error(result?.error || 'The ESP32 could not deliver the video frame.');
           }
@@ -225,12 +232,12 @@
     <p class="hint">Center your subject in the camera preview. The FPGA will show the video and predicted class on the LCD.</p>
     <fieldset>
       <legend>Video format</legend>
-      <label><input type="checkbox" bind:checked={jpeg} /> JPEG compression</label>
-      {#if jpeg}
+      <label><input type="checkbox" checked={jpeg && !rgbOnly} onchange={event => jpeg = event.currentTarget.checked} disabled={rgbOnly} /> JPEG compression</label>
+      {#if jpeg && !rgbOnly}
         <label for="video-quality">JPEG quality <span>{quality}%</span></label>
         <input id="video-quality" type="range" min="1" max="100" step="1" bind:value={quality} />
       {:else}
-        <p class="hint">RGB565 · 200 KiB per frame</p>
+        <p class="hint">{rgbOnly ? 'The FPGA supports RGB565 video only.' : 'RGB565 · 200 KiB per frame'}</p>
       {/if}
     </fieldset>
     {#if starting || previewing}

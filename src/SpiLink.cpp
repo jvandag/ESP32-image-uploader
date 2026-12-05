@@ -310,6 +310,7 @@ bool SpiLink::sendImage(const uint8_t* pixels, uint8_t depth, uint8_t animal, St
 
 bool SpiLink::sendImage(const uint8_t* data, size_t size, uint8_t depth, uint8_t animal,
                         String& error, uint32_t& payloadUs) {
+  videoFailure_ = VideoFailure::None;
   if (depth != 16 && depth != 24) { error = "Unsupported image depth."; return false; }
   if (size != 320U * 320U * (depth / 8U)) { error = "Invalid raw image length."; return false; }
   return sendFrame(data, size, depth, animal, false, error, payloadUs);
@@ -317,6 +318,7 @@ bool SpiLink::sendImage(const uint8_t* data, size_t size, uint8_t depth, uint8_t
 
 bool SpiLink::sendJpeg(const uint8_t* data, size_t size, uint8_t animal, String& error,
                        uint32_t& payloadUs) {
+  videoFailure_ = VideoFailure::None;
   if (size < 4 || size > kMaxJpegBytes) { error = "Invalid JPEG length."; return false; }
   return sendFrame(data, size, 0, animal, true, error, payloadUs);
 }
@@ -332,17 +334,19 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
     error = "This FPGA receiver supports only 16-bit images. Install the supplied RGB888 receiver patch to send 24-bit images.";
     return false;
   }
-  if (jpeg && !(user_ & kStatusJpeg)) {
-    error = "This FPGA receiver does not support JPEG uploads.";
-    return false;
-  }
   const bool video = (jpeg || depth == 16) && animal == kVideoLabel;
   if (video && !(user_ & kStatusVideo)) {
-    error = "Update the FPGA image application to support video mode.";
+    videoFailure_ = VideoFailure::Unsupported;
+    error = "Run the current ddr2_test application on the FPGA to use browser video.";
     return false;
   }
-  if (video && jpeg && !(user_ & kStatusJpegVideo)) {
-    error = "Update the FPGA image application to support JPEG video, or turn off JPEG compression.";
+  if (video && jpeg && (!(user_ & kStatusJpeg) || !(user_ & kStatusJpegVideo))) {
+    videoFailure_ = VideoFailure::JpegUnsupported;
+    error = "The FPGA supports RGB565 video only. Turn off JPEG compression.";
+    return false;
+  }
+  if (jpeg && !(user_ & kStatusJpeg)) {
+    error = "This FPGA receiver does not support JPEG uploads.";
     return false;
   }
   const bool pipeline = video && !jpeg && (user_ & kStatusPipeline);

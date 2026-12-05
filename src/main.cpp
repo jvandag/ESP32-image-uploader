@@ -222,6 +222,7 @@ void finishUpload() {
     server.send(200, "application/json", response + timing + "}");
   } else {
     if (!spiReady) error = "SPI initialization failed.";
+    else if (fpgaLink.videoFailure() == SpiLink::VideoFailure::JpegUnsupported) timing += ",\"code\":\"jpeg-video-unsupported\"";
     error.replace("\\", "\\\\"); error.replace("\"", "\\\"");
     server.send(spiReady ? 502 : 503, "application/json", "{\"ok\":false,\"error\":\"" + error + "\"" + timing + "}");
   }

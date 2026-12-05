@@ -233,13 +233,15 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   const bool validJpeg = format == 0 && size >= 4 && size <= kMaxJpegBytes &&
     pixels[0] == 255 && pixels[1] == 216 && pixels[size - 2] == 255 && pixels[size - 1] == 217;
   const bool validRaw = (format == 16 || format == 24) && size == Pixels * format / 8;
-  const bool ok = spiReady && validAnimal && (validJpeg || validRaw) && (validJpeg
+  const bool canSend = spiReady && validAnimal && (validJpeg || validRaw);
+  const bool ok = canSend && (validJpeg
     ? link.sendJpeg(pixels, size, animal, error, payloadUs)
     : link.sendImage(pixels, size, format, animal, error, payloadUs));
   if (!ok) Serial.printf("[cloud] FPGA delivery failed: %s\n", spiReady ? error.c_str() : "SPI unavailable");
   const int displayed = ok ? link.displayedVideoCount() : -1;
   receipt[4] = ok ? (displayed >= 0 ? 3 : 1) : 0;
-  receipt[5] = ok ? classId(link.classification()) : 0xff;
+  const auto videoFailure = canSend ? link.videoFailure() : SpiLink::VideoFailure::None;
+  receipt[5] = ok ? classId(link.classification()) : static_cast<uint8_t>(videoFailure);
   receipt[6] = displayed >= 0 ? displayed : 0;
   writeBigEndian(receipt + 7, payloadUs, 4);
   writeBigEndian(receipt + 11, ok ? link.processingMs10() : UINT32_MAX, 4);

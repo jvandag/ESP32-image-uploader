@@ -207,6 +207,13 @@ export class CameraRelay extends DurableObject {
     const result = status & 1
       ? { id, ok: true, spiBytes: sender.pending.size, classification: CLASSES[classification] ?? null, videoDisplayed: status & 2 ? displayed : null }
       : { id, ok: false, error: 'ESP32 could not deliver the frame. Check the FPGA and serial log.' };
+    // Failed receipts reuse the classification byte. Older firmware sends 0xff.
+    if (!result.ok && classification === 1) {
+      result.error = 'Run the current ddr2_test application on the FPGA to use browser video.';
+    } else if (!result.ok && classification === 2) {
+      result.code = 'jpeg-video-unsupported';
+      result.error = 'The FPGA supports RGB565 video only. Turn off JPEG compression.';
+    }
     if (message.byteLength === 35) {
       const view = new DataView(message);
       const processing = view.getUint32(11), classification = view.getUint32(15);

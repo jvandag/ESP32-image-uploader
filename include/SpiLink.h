@@ -37,6 +37,8 @@ constexpr size_t kMaxJpegBytes = 320 * 320 * 3;
 class SpiLink {
  public:
   static constexpr uint8_t kVideoLabel = 0xff;
+  // Also used in failed hosted receipts in place of the classification byte.
+  enum class VideoFailure : uint8_t { None = 0xff, Unsupported = 1, JpegUnsupported = 2 };
   // Call once at boot. Allocates reusable DMA buffers and configures SPI2.
   // A true result means the local driver is initialized, not that an FPGA replied.
   bool begin();
@@ -49,6 +51,7 @@ class SpiLink {
   uint32_t classificationMs10() const { return classificationMs10_; }
   uint32_t lcdMs10() const { return lcdMs10_; }
   uint8_t imageIndex() const { return activeIndex_; }
+  VideoFailure videoFailure() const { return videoFailure_; }
   // pixels must point to a full 320x320 raw frame for the supplied depth (16/24).
   // The caller owns it and must keep it alive until this blocking call returns.
   // animal is the expected class ID, not a classification inferred here.
@@ -103,6 +106,7 @@ class SpiLink {
   // as a received reply, but sendImage must return false for that transfer.
   bool receipt_ = false, receiptValid_ = false, frameRejected_ = false;
   bool classificationReceived_ = false;
+  VideoFailure videoFailure_ = VideoFailure::None;
   const char* classification_ = nullptr;
   uint32_t processingMs10_ = UINT32_MAX, classificationMs10_ = UINT32_MAX, lcdMs10_ = UINT32_MAX;
   String line_;

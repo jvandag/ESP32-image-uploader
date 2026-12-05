@@ -178,6 +178,42 @@ test('video sends JPEG at selectable quality and can switch back to RGB565', asy
   await page.getByRole('button', { name: 'Stop video' }).click();
 });
 
+test('video falls back to RGB565 when the FPGA only supports raw video', async ({ page }) => {
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 320;
+    const context = canvas.getContext('2d');
+    const stream = canvas.captureStream(30);
+    navigator.mediaDevices.getUserMedia = async () => stream;
+    let shade = 0;
+    function draw() {
+      context.fillStyle = `rgb(${shade++ % 256}, 37, 71)`;
+      context.fillRect(0, 0, 320, 320);
+      if (stream.active) requestAnimationFrame(draw);
+    }
+    draw();
+  });
+  const formats = [];
+  await page.route('**/api/image?**', route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('format') === 'jpeg') {
+      formats.push('jpeg');
+      return route.fulfill({ status: 502, json: { ok: false, code: 'jpeg-video-unsupported' } });
+    }
+    formats.push(params.get('depth'));
+    return route.fulfill({ json: { ok: true, classification: 'cat' } });
+  });
+  await page.getByRole('radio', { name: 'Video mode' }).check();
+  await page.getByRole('button', { name: 'Start video' }).click();
+  await expect.poll(() => formats.slice(0, 2)).toEqual(['jpeg', '16']);
+  await expect(page.getByText('The FPGA supports RGB565 video only.')).toBeVisible();
+  const compression = page.getByRole('checkbox', { name: 'JPEG compression' });
+  await expect(compression).not.toBeChecked();
+  await expect(compression).toBeDisabled();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Stop video' }).click();
+});
+
 test('a failed video upload leaves the camera preview active', async ({ page }) => {
   await page.evaluate(() => {
     const canvas = document.createElement('canvas');
