@@ -25,7 +25,7 @@
   let error = $state('');
   let lastFrameClass = $state('');
   let timing = $state(null);
-  let jpeg = $state(false);
+  let jpeg = $state(true);
   let quality = $state(95);
 
   function disconnect(errorMessage) {

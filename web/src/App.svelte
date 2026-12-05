@@ -3,6 +3,7 @@
   // the pixel math, while the ESP32 owns SPI delivery and receipt verification.
   import { onMount } from 'svelte';
   import LiveVideo from './LiveVideo.svelte';
+  import PhotoCamera from './PhotoCamera.svelte';
   import TransferTiming from './TransferTiming.svelte';
   import { connectCloudCamera } from './cloudCamera.js';
   import { MAX_FILE_BYTES, cropRectangle, prepareImage, validateDimensions } from './image.js';
@@ -16,7 +17,7 @@
   // width/height/side are ORIGINAL pixels. Slider x/y are percentages, not
   // pixels; cropRectangle translates them into legal top-left coordinates.
   let width = $state(0), height = $state(0), side = $state(320);
-  let jpeg = $state(false), quality = $state(95), jpegAvailable = $state(false);
+  let jpeg = $state(true), quality = $state(95), jpegAvailable = $state(true);
   let preparing = $state(false);
   const hosted = import.meta.env.MODE === 'cloud';
   let requiresAccessKey = $state(null), accessKey = $state('');
@@ -40,7 +41,7 @@
     preparing = false;
     if (!cropped || !image || !crop) return;
     const sourceImage = image, sourceCrop = crop;
-    if (!jpeg) {
+    if (!jpeg || !jpegAvailable) {
       try { prepared = prepareImage(sourceImage, sourceCrop, depth); }
       catch (e) { error = e.message; }
       return;
@@ -94,8 +95,7 @@
     return () => { controller.abort(); if (source) URL.revokeObjectURL(source); };
   });
 
-  async function loadFile(event) {
-    const file = event.currentTarget.files?.[0];
+  async function loadImage(file) {
     if (!file) return;
     const token = ++generation;
     error = ''; message = ''; loading = true;
@@ -253,17 +253,14 @@
          then preview/submit. Disabled controls prevent mutation during upload. -->
     <section class="panel controls" aria-label="Image controls">
       <h2>Your image</h2>
-      <label class="upload" class:disabled={busy || loading}>
-        <strong>Take a picture</strong>
-        <input type="file" accept="image/*" capture="environment" onchange={loadFile} disabled={busy || loading} />
-      </label>
+      <PhotoCamera disabled={busy || loading} onCapture={loadImage} />
       <label class="upload" class:disabled={busy || loading}>
         <!-- Keep a native file input for mobile pickers and keyboard access.
              CSS stretches the transparent input across the styled label. -->
         <span class="upload-icon" aria-hidden="true">＋</span>
         <strong>{loading ? 'Opening image…' : 'Upload an image'}</strong>
         <span>JPEG, PNG, WebP, AVIF, or BMP · up to 30 MB</span>
-        <input type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp" onchange={loadFile} disabled={busy || loading} />
+        <input type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp" onchange={event => loadImage(event.currentTarget.files?.[0])} disabled={busy || loading} />
       </label>
       <p class="hint">Minimum 320 × 320 pixels. Any starting aspect ratio.</p>
       <fieldset disabled={busy}>
@@ -299,7 +296,7 @@
           {#if jpegAvailable}
             <label><input type="checkbox" bind:checked={jpeg} onchange={() => { error = ''; message = ''; }} /> JPEG compression</label>
           {/if}
-          {#if jpeg}
+          {#if jpeg && jpegAvailable}
             <label for="quality">JPEG quality <span>{quality}%</span></label>
             <input id="quality" type="range" min="1" max="100" step="1" bind:value={quality} />
           {:else}
@@ -332,7 +329,7 @@
       {#if image && crop}
         {#if cropped && prepared}
           <div class="output"><img src={prepared.preview} alt="Cropped 320 by 320 upload preview" /></div>
-          <p class="caption">{jpeg ? `JPEG at ${quality}%` : `${depth}-bit`} upload preview · {((prepared.blob?.size ?? prepared.bytes.length) / 1024).toFixed(1)} KiB</p>
+          <p class="caption">{prepared.blob ? `JPEG at ${quality}%` : `${depth}-bit`} upload preview · {((prepared.blob?.size ?? prepared.bytes.length) / 1024).toFixed(1)} KiB</p>
         {:else}
           <!-- Keep the displayed source aspect ratio and cap its height through
                a proportional max-width. Overlay percentages then stay aligned

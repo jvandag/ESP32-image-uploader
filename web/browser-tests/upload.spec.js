@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 // RGB channels make the raw upload bytes predictable without shipping photo
 // fixtures. Base64 here is only for moving a TEST fixture to Node; production
 // uploads remain binary multipart data, not Base64.
-async function upload(page, width, height, color = 'rgb(19, 37, 71)', selector = 'input[type=file]:not([capture])') {
+async function upload(page, width, height, color = 'rgb(19, 37, 71)') {
   const encoded = await page.evaluate(({ width, height, color }) => {
     const canvas = document.createElement('canvas');
     canvas.width = width; canvas.height = height;
@@ -12,7 +12,7 @@ async function upload(page, width, height, color = 'rgb(19, 37, 71)', selector =
     context.fillStyle = color; context.fillRect(0, 0, width, height);
     return canvas.toDataURL('image/png').split(',')[1];
   }, { width, height, color });
-  await page.locator(selector).setInputFiles({ name: 'animal.png', mimeType: 'image/png', buffer: Buffer.from(encoded, 'base64') });
+  await page.locator('input[type=file]').setInputFiles({ name: 'animal.png', mimeType: 'image/png', buffer: Buffer.from(encoded, 'base64') });
   // Playwright injects the fixture into the native input, exercising the real
   // change handler, browser decode, validation, and Svelte state transitions.
 }
@@ -77,6 +77,7 @@ test('video sends after acceptance and counts LCD completions separately across 
   });
 
   await page.getByText('Video mode', { exact: true }).click();
+  await page.getByRole('checkbox', { name: 'JPEG compression' }).uncheck();
   await page.getByRole('button', { name: 'Start video' }).click();
   await expect.poll(() => requests).toBe(1);
   // Keep the receipt pending while fresh camera frames become available.
@@ -98,11 +99,21 @@ test('video sends after acceptance and counts LCD completions separately across 
   await expect(page.locator('input[type=file]:not([capture])')).toBeVisible();
 });
 
-test('camera capture opens the same crop editor as image upload', async ({ page }) => {
-  const camera = 'input[type=file][capture=environment]';
-  await expect(page.locator(camera)).toBeEnabled();
-  await upload(page, 400, 400, undefined, camera);
+test('taking a picture opens the device camera and releases it after capture', async ({ page }) => {
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 400;
+    navigator.mediaDevices.getUserMedia = async () => {
+      window.testPhotoCamera = canvas.captureStream();
+      canvas.getContext('2d').fillRect(0, 0, 400, 400);
+      return window.testPhotoCamera;
+    };
+  });
+  await page.getByRole('button', { name: 'Take a picture' }).click();
+  await expect(page.locator('video[aria-label="Photo camera preview"]')).toBeVisible();
+  await page.getByRole('button', { name: 'Capture photo' }).click();
   await expect(page.getByRole('button', { name: 'Use this crop' })).toBeVisible();
+  expect(await page.evaluate(() => window.testPhotoCamera.getVideoTracks()[0].readyState)).toBe('ended');
 });
 
 test('video releases the camera after 15 minutes', async ({ page }) => {
@@ -158,7 +169,7 @@ test('video sends JPEG at selectable quality and can switch back to RGB565', asy
   });
   await page.getByText('Video mode', { exact: true }).click();
   const compression = page.getByRole('checkbox', { name: 'JPEG compression' });
-  await compression.check();
+  await expect(compression).toBeChecked();
   await page.getByRole('slider', { name: /JPEG quality/ }).fill('45');
   await page.getByRole('button', { name: 'Start video' }).click();
   await expect.poll(() => formats.has('jpeg')).toBe(true);
@@ -217,6 +228,7 @@ for (const depth of [16, 24]) {
     await page.locator('#vertical').fill('100');
     // Exercise the smallest legal square at the far end of both travel ranges.
     await page.getByRole('button', { name: 'Use this crop' }).click();
+    await page.getByRole('checkbox', { name: 'JPEG compression' }).uncheck();
     await page.locator('#depth').fill(String(depth));
     await expect(page.locator('.caption')).toContainText(`${depth}-bit`);
     const dimensions = await page.locator('.output img').evaluate(img => ({ width: img.naturalWidth, height: img.naturalHeight }));
@@ -278,7 +290,7 @@ test('uploads baseline 4:2:0 JPEG with the selected quality and shows delivery t
 
   await upload(page, 320, 320);
   await page.getByRole('button', { name: 'Use this crop' }).click();
-  await page.getByRole('checkbox', { name: 'JPEG compression' }).check();
+  await expect(page.getByRole('checkbox', { name: 'JPEG compression' })).toBeChecked();
   const quality = page.getByLabel('JPEG quality');
   await expect(quality).toHaveValue('95');
   for (const value of [95, 30]) {

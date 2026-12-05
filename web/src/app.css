@@ -166,10 +166,6 @@ h3 {
   border-color: #8be3c9;
 }
 
-.upload + .upload {
-  margin-top: .75rem;
-}
-
 .upload strong {
   font-size: 1.0625rem;
 }

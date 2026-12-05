@@ -23,7 +23,7 @@ The page shows browser-to-FPGA elapsed time and SPI payload time after a success
 
 ## Image flow
 
-1. Choose a JPEG, PNG, WebP, AVIF, or BMP that the browser can decode. Both source dimensions must be at least 320 pixels; the starting ratio is unrestricted. Input is capped at 30 MiB and 40 megapixels. HEIC is not supported.
+1. In **Picture mode**, choose **Take a picture** to open the device camera over HTTPS or localhost, or **Upload an image** to select a JPEG, PNG, WebP, AVIF, or BMP that the browser can decode. Both source dimensions must be at least 320 pixels. Input is capped at 30 MiB and 40 megapixels. HEIC is not supported. Picture and Video modes default to JPEG at 95% quality. Turn off **JPEG compression** to send raw pixels.
 2. Select bird, cat, dog, or horse as the expected class. This is a user-provided label, not browser-side animal detection. The FPGA performs classification.
 3. Adjust the square crop's size and horizontal/vertical position. The crop never selects less than 320×320 source pixels. Preview it, or return to adjust the crop.
 4. Use the two-position slider to choose 16 or 24 bits **per pixel**. The browser resizes the selected area to exactly 320×320 and converts the pixels before uploading. The preview shows the selected upload precision. Transparency is composited onto white.

@@ -1,0 +1,89 @@
+<script>
+  import { onDestroy } from 'svelte';
+
+  let { disabled = false, onCapture } = $props();
+  let session, stream;
+  let preview = $state();
+  let open = $state(false), ready = $state(false), capturing = $state(false), error = $state('');
+
+  $effect(() => { if (disabled) close(); });
+
+  function close() {
+    session?.abort();
+    session = undefined;
+    stream?.getTracks().forEach(track => track.stop());
+    stream = undefined;
+    if (preview) preview.srcObject = null;
+    open = ready = capturing = false;
+  }
+
+  async function start() {
+    error = '';
+    if (!navigator.mediaDevices?.getUserMedia) {
+      error = 'Open the site over HTTPS or on localhost to use the camera.';
+      return;
+    }
+    const controller = new AbortController();
+    session = controller;
+    open = true;
+    try {
+      const camera = await navigator.mediaDevices.getUserMedia({
+        audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      });
+      if (controller.signal.aborted) {
+        camera.getTracks().forEach(track => track.stop());
+        return;
+      }
+      stream = camera;
+      stream.getVideoTracks()[0].addEventListener('ended', () => {
+        error = 'The camera disconnected.';
+        close();
+      }, { signal: controller.signal });
+      preview.srcObject = stream;
+      await preview.play();
+      if (!controller.signal.aborted) ready = true;
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      error = cause.name === 'NotAllowedError' ? 'Camera access was denied. Allow camera access and try again.' : 'Could not open the camera.';
+      close();
+    }
+  }
+
+  function capture() {
+    if (!ready || capturing || !preview.videoWidth || !preview.videoHeight) return;
+    const { signal } = session;
+    const canvas = document.createElement('canvas');
+    canvas.width = preview.videoWidth;
+    canvas.height = preview.videoHeight;
+    const context = canvas.getContext('2d');
+    if (!context) { error = 'Could not capture the image.'; return; }
+    context.drawImage(preview, 0, 0);
+    capturing = true;
+    canvas.toBlob(blob => {
+      if (signal.aborted) return;
+      close();
+      if (blob) void onCapture(new File([blob], 'camera.png', { type: 'image/png' }));
+      else error = 'Could not capture the image.';
+    }, 'image/png');
+  }
+
+  onDestroy(close);
+</script>
+
+{#if open}
+  <!-- The preview is muted and has only a camera video track. -->
+  <!-- svelte-ignore a11y_media_has_caption -->
+  <video bind:this={preview} muted playsinline hidden={!ready} aria-label="Photo camera preview"></video>
+  {#if !ready}<p role="status">Waiting for the camera…</p>{/if}
+  <button type="button" class="primary" disabled={!ready || capturing} onclick={capture}>Capture photo</button>
+  <button type="button" class="secondary" onclick={close}>Cancel camera</button>
+{:else}
+  <button type="button" class="secondary camera" {disabled} onclick={start}>Take a picture</button>
+{/if}
+{#if error}<p class="error" role="alert">{error}</p>{/if}
+
+<style>
+  video { display: block; width: 100%; border-radius: .625rem; margin-bottom: .75rem; }
+  video[hidden] { display: none; }
+  .camera { width: 100%; margin-bottom: .75rem; }
+</style>
