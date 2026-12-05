@@ -23,6 +23,7 @@ constexpr size_t kMinChunk = 512;
 constexpr uint8_t kCmdQuadWrite = 0x81;
 constexpr uint16_t kStatusQuad = 0x0010, kStatusJpeg = 0x0020, kStatusVideo = 0x0040;
 constexpr uint16_t kStatusPipeline = 0x0080;
+constexpr uint16_t kStatusJpegVideo = 0x0002;
 constexpr uint8_t kVideoDepth = 0x80;
 constexpr bool kQuadPins = (FPGA_PIN_IO2 >= 0) && (FPGA_PIN_IO3 >= 0);
 
@@ -335,12 +336,16 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
     error = "This FPGA receiver does not support JPEG uploads.";
     return false;
   }
-  const bool video = !jpeg && depth == 16 && animal == kVideoLabel;
+  const bool video = (jpeg || depth == 16) && animal == kVideoLabel;
   if (video && !(user_ & kStatusVideo)) {
     error = "Update the FPGA image application to support video mode.";
     return false;
   }
-  const bool pipeline = video && (user_ & kStatusPipeline);
+  if (video && jpeg && !(user_ & kStatusJpegVideo)) {
+    error = "Update the FPGA image application to support JPEG video, or turn off JPEG compression.";
+    return false;
+  }
+  const bool pipeline = video && !jpeg && (user_ & kStatusPipeline);
   drain();
   // Clear old text/receipt state and calculate the expected checksum before
   // starting the peer's image timeout. Pixels remain owned by the HTTP caller.

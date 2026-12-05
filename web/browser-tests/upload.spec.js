@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 // RGB channels make the raw upload bytes predictable without shipping photo
 // fixtures. Base64 here is only for moving a TEST fixture to Node; production
 // uploads remain binary multipart data, not Base64.
-async function upload(page, width, height, color = 'rgb(19, 37, 71)') {
+async function upload(page, width, height, color = 'rgb(19, 37, 71)', selector = 'input[type=file]:not([capture])') {
   const encoded = await page.evaluate(({ width, height, color }) => {
     const canvas = document.createElement('canvas');
     canvas.width = width; canvas.height = height;
@@ -12,7 +12,7 @@ async function upload(page, width, height, color = 'rgb(19, 37, 71)') {
     context.fillStyle = color; context.fillRect(0, 0, width, height);
     return canvas.toDataURL('image/png').split(',')[1];
   }, { width, height, color });
-  await page.locator('input[type=file]').setInputFiles({ name: 'animal.png', mimeType: 'image/png', buffer: Buffer.from(encoded, 'base64') });
+  await page.locator(selector).setInputFiles({ name: 'animal.png', mimeType: 'image/png', buffer: Buffer.from(encoded, 'base64') });
   // Playwright injects the fixture into the native input, exercising the real
   // change handler, browser decode, validation, and Svelte state transitions.
 }
@@ -93,9 +93,16 @@ test('video sends after acceptance and counts LCD completions separately across 
   await expect(page.getByText(/LCD displayed 0/)).toBeVisible();
   releaseThird();
   await expect(page.getByText(/LCD displayed 1/)).toBeVisible();
-  await page.getByText('Upload picture', { exact: true }).click();
+  await page.getByText('Take a picture or upload an image', { exact: true }).click();
   expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('ended');
-  await expect(page.locator('input[type=file]')).toBeVisible();
+  await expect(page.locator('input[type=file]:not([capture])')).toBeVisible();
+});
+
+test('camera capture opens the same crop editor as image upload', async ({ page }) => {
+  const camera = 'input[type=file][capture=environment]';
+  await expect(page.locator(camera)).toBeEnabled();
+  await upload(page, 400, 400, undefined, camera);
+  await expect(page.getByRole('button', { name: 'Use this crop' })).toBeVisible();
 });
 
 test('video releases the camera after 15 minutes', async ({ page }) => {
@@ -114,6 +121,50 @@ test('video releases the camera after 15 minutes', async ({ page }) => {
   await expect(page.getByRole('alert')).toContainText('Video stopped after 15 minutes');
   await expect(page.getByRole('button', { name: 'Start video' })).toBeEnabled();
   expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('ended');
+});
+
+test('video sends JPEG at selectable quality and can switch back to RGB565', async ({ page }) => {
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 320;
+    const context = canvas.getContext('2d');
+    const stream = canvas.captureStream(30);
+    navigator.mediaDevices.getUserMedia = async () => stream;
+    let shade = 0;
+    function draw() {
+      context.fillStyle = `rgb(${shade++ % 256}, 37, 71)`;
+      context.fillRect(0, 0, 320, 320);
+      if (stream.active) requestAnimationFrame(draw);
+    }
+    draw();
+  });
+  const formats = new Set();
+  await page.route('**/api/image?**', async route => {
+    const request = route.request();
+    const params = new URL(request.url()).searchParams;
+    expect(params.get('mode')).toBe('video');
+    if (params.get('format') === 'jpeg') {
+      const body = request.postDataBuffer();
+      const start = body.indexOf('\r\n\r\n') + 4;
+      const size = Number(params.get('bytes'));
+      expect(body.subarray(start, start + 2)).toEqual(Buffer.from([255, 216]));
+      expect(body.subarray(start + size - 2, start + size)).toEqual(Buffer.from([255, 217]));
+      formats.add('jpeg');
+    } else {
+      expect(params.get('depth')).toBe('16');
+      formats.add('raw');
+    }
+    await route.fulfill({ json: { ok: true, classification: 'cat' } });
+  });
+  await page.getByText('Video mode', { exact: true }).click();
+  const compression = page.getByRole('checkbox', { name: 'JPEG compression' });
+  await compression.check();
+  await page.getByRole('slider', { name: /JPEG quality/ }).fill('45');
+  await page.getByRole('button', { name: 'Start video' }).click();
+  await expect.poll(() => formats.has('jpeg')).toBe(true);
+  await compression.uncheck();
+  await expect.poll(() => formats.has('raw')).toBe(true);
+  await page.getByRole('button', { name: 'Stop video' }).click();
 });
 
 test('a failed video upload leaves the camera preview active', async ({ page }) => {

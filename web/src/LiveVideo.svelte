@@ -25,6 +25,8 @@
   let error = $state('');
   let lastFrameClass = $state('');
   let timing = $state(null);
+  let jpeg = $state(false);
+  let quality = $state(95);
 
   function disconnect(errorMessage) {
     connection?.abort();
@@ -142,33 +144,47 @@
         }
         cancelPendingFrame = undefined;
         lastFrameTime = video.currentTime;
+        let compressionMs;
         try {
           const { videoWidth: width, videoHeight: height } = video;
           const side = Math.min(width, height);
           context.drawImage(video, (width - side) / 2, (height - side) / 2, side, side,
             0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
-          const bytes = encodePixels(context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE).data, 16);
+          const frame = context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
+          const compressed = jpeg;
+          const frameQuality = quality;
+          let body;
+          if (compressed) {
+            const { encodeJpegFrame } = await import('./jpeg.js');
+            const encoded = await encodeJpegFrame(frame, frameQuality);
+            body = encoded.blob;
+            compressionMs = encoded.compressionMs;
+          } else {
+            body = new Blob([encodePixels(frame.data, 16)], { type: 'application/octet-stream' });
+          }
+          if (signal.aborted) return;
+          if (Date.now() >= expiresAt) { expireSession(); return; }
           let result;
           const frameStarted = performance.now();
           if (sendCloud) {
-            result = await sendCloud(bytes);
+            result = await sendCloud(new Uint8Array(await body.arrayBuffer()), compressed ? 0 : 16);
           } else {
             const form = new FormData();
-            form.append('image', new Blob([bytes], { type: 'application/octet-stream' }), 'frame.rgb');
-            const response = await fetch('/api/image?mode=video&depth=16', {
+            form.append('image', body, compressed ? 'frame.jpg' : 'frame.rgb');
+            const format = compressed ? `format=jpeg&bytes=${body.size}` : 'depth=16';
+            const response = await fetch(`/api/image?mode=video&${format}`, {
               method: 'POST', body: form, signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
             });
             result = await response.json().catch(() => null);
-            if (!response.ok) throw new Error(result?.error || 'The ESP32 could not deliver the video frame.');
-          }
-          if (!result?.ok) {
-            if (result) timing = result.timing ?? { ...result, totalMs: performance.now() - frameStarted };
-            throw new Error(result?.error || 'The ESP32 could not deliver the video frame.');
+            if (!response.ok && !result) throw new Error('The ESP32 could not deliver the video frame.');
           }
           if (signal.aborted) return;
+          timing = { ...(result?.timing ?? { ...result, totalMs: performance.now() - frameStarted }), compressionMs };
+          if (!result?.ok) {
+            throw new Error(result?.error || 'The ESP32 could not deliver the video frame.');
+          }
           frames += 1;
           lastFrameClass = result.classification ?? 'Unavailable';
-          timing = result.timing ?? { ...result, totalMs: performance.now() - frameStarted };
           const elapsed = performance.now() - started;
           acceptedFps = frames * 1000 / elapsed;
           const count = result.videoDisplayed;
@@ -187,6 +203,8 @@
           void sendFrame();
         } catch (e) {
           if (signal.aborted) return;
+          if (e.timing) timing = { ...e.timing, compressionMs };
+          else if (Number.isFinite(compressionMs)) timing = { ...timing, compressionMs };
           disconnect(e.name === 'TimeoutError' ? 'The video frame timed out. Check the ESP32 and FPGA.' : e.message);
         }
       }
@@ -205,6 +223,16 @@
   <section class="panel" aria-label="Video controls">
     <h2>Live video</h2>
     <p class="hint">Center your subject in the camera preview. The FPGA will show the video and predicted class on the LCD.</p>
+    <fieldset>
+      <legend>Video format</legend>
+      <label><input type="checkbox" bind:checked={jpeg} /> JPEG compression</label>
+      {#if jpeg}
+        <label for="video-quality">JPEG quality <span>{quality}%</span></label>
+        <input id="video-quality" type="range" min="1" max="100" step="1" bind:value={quality} />
+      {:else}
+        <p class="hint">RGB565 · 200 KiB per frame</p>
+      {/if}
+    </fieldset>
     {#if starting || previewing}
       <button type="button" class="secondary" onclick={stop}>{previewing ? 'Stop video' : 'Cancel camera'}</button>
       {#if previewing && !starting && !running}

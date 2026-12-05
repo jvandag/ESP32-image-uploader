@@ -237,7 +237,7 @@
   <fieldset class="input-modes" disabled={busy}>
     <legend>Input mode</legend>
     <div class="animals">
-      <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Upload picture</label>
+      <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Take a picture or upload an image</label>
       <label class:chosen={inputMode === 'video'}><input type="radio" name="input-mode" value="video" bind:group={inputMode} />Video mode</label>
     </div>
   </fieldset>
@@ -254,10 +254,14 @@
     <section class="panel controls" aria-label="Image controls">
       <h2>Your image</h2>
       <label class="upload" class:disabled={busy || loading}>
+        <strong>Take a picture</strong>
+        <input type="file" accept="image/*" capture="environment" onchange={loadFile} disabled={busy || loading} />
+      </label>
+      <label class="upload" class:disabled={busy || loading}>
         <!-- Keep a native file input for mobile pickers and keyboard access.
              CSS stretches the transparent input across the styled label. -->
         <span class="upload-icon" aria-hidden="true">＋</span>
-        <strong>{loading ? 'Opening image…' : image ? 'Choose another photo' : 'Choose a photo'}</strong>
+        <strong>{loading ? 'Opening image…' : 'Upload an image'}</strong>
         <span>JPEG, PNG, WebP, AVIF, or BMP · up to 30 MB</span>
         <input type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp" onchange={loadFile} disabled={busy || loading} />
       </label>

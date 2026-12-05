@@ -13,7 +13,7 @@ function validImage(message) {
   if (!(message instanceof ArrayBuffer) || message.byteLength < 6) return false;
   const bytes = new Uint8Array(message);
   const format = bytes[4], animal = bytes[5], size = bytes.length - 6;
-  if (animal > 3 && !(animal === 255 && format === 16)) return false;
+  if (animal > 3 && !(animal === 255 && (format === 0 || format === 16))) return false;
   if (format === 0) return size >= 4 && size <= PIXELS * 3 && bytes[6] === 255 && bytes[7] === 216 &&
     bytes.at(-2) === 255 && bytes.at(-1) === 217;
   return (format === 16 || format === 24) && size === PIXELS * format / 8;

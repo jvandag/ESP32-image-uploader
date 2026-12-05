@@ -91,8 +91,9 @@ void receiveUpload() {
     // could turn an invalid value such as "16junk" into a seemingly valid 16.
     const bool photo = mode.isEmpty() && (animal == "0" || animal == "1" || animal == "2" || animal == "3") &&
                        (uploadJpeg || (format.isEmpty() && (depth == "16" || depth == "24")));
-    if (!(photo || (video && depth == "16" && format.isEmpty() && animal.isEmpty())) || upload.name != "image") {
-      failUpload("Send a photo with animal=0..3 or an RGB565 frame with mode=video."); return;
+    const bool videoFormat = (uploadJpeg && depth.isEmpty()) || (depth == "16" && format.isEmpty());
+    if (!(photo || (video && videoFormat && animal.isEmpty())) || upload.name != "image") {
+      failUpload("Send a photo with animal=0..3 or a JPEG or RGB565 frame with mode=video."); return;
     }
     uploadDepth = depth.toInt(); uploadAnimal = video ? SpiLink::kVideoLabel : animal.toInt();
     if (uploadJpeg) {

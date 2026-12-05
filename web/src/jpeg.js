@@ -11,13 +11,16 @@ async function loadEncoder() {
 }
 
 export async function prepareJpeg(image, crop, quality) {
+  const { context } = cropCanvas(image, crop);
+  return encodeJpegFrame(context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE), quality);
+}
+
+export async function encodeJpegFrame(data, quality) {
   encoder ??= loadEncoder().catch(error => {
     encoder = undefined;
     throw error;
   });
   await encoder;
-  const { context } = cropCanvas(image, crop);
-  const data = context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
   const started = performance.now();
   const bytes = await encode(data, {
     quality,

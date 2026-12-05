@@ -229,7 +229,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   // SPI stays on the Arduino loop, alongside the existing HTTP upload handler.
   String error;
   uint32_t payloadUs = 0;
-  const bool validAnimal = animal < 4 || (animal == SpiLink::kVideoLabel && format == 16);
+  const bool validAnimal = animal < 4 || (animal == SpiLink::kVideoLabel && (format == 0 || format == 16));
   const bool validJpeg = format == 0 && size >= 4 && size <= kMaxJpegBytes &&
     pixels[0] == 255 && pixels[1] == 216 && pixels[size - 2] == 255 && pixels[size - 1] == 217;
   const bool validRaw = (format == 16 || format == 24) && size == Pixels * format / 8;

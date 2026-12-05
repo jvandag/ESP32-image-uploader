@@ -229,6 +229,13 @@ int main() {
   assert(peer.received == jpeg && (peer.mailbox >> 24) == 3 && ((peer.mailbox >> 8) & 255) == 2);
   reset(); peer.user |= 0x20; peer.rejectJpeg = true;
   assert(!link.sendJpeg(jpeg.data(), jpeg.size(), 2, error, payloadUs) && error.contains("rejected the JPEG"));
+  reset(); peer.user |= 0xE0;
+  assert(!link.sendJpeg(jpeg.data(), jpeg.size(), SpiLink::kVideoLabel, error, payloadUs) && peer.mailbox == 0);
+  assert(error.contains("JPEG video"));
+  reset(); peer.user |= 0xFFE2;
+  assert(link.sendJpeg(jpeg.data(), jpeg.size(), SpiLink::kVideoLabel, error, payloadUs));
+  assert((peer.mailbox & 0xFF00FFFF) == 0x0300FF00 && peer.received == jpeg);
+  assert(link.classification() && strcmp(link.classification(), "cat") == 0);
   reset();
   assert(!link.sendImage(pixels.data(), 16, SpiLink::kVideoLabel, error) && peer.mailbox == 0);
   assert(error.contains("support video mode"));
