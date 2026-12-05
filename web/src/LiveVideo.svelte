@@ -266,8 +266,8 @@
     <TransferTiming {timing} />
     {#if frames}
       <p class="status">
-        FPGA accepted {frames} · {acceptedFps.toFixed(1)} FPS average<br />
-        {#if hasDisplayCounter}LCD displayed {displayed} · {displayedFps.toFixed(1)} FPS average{/if}
+        FPGA accepted {frames} · {acceptedFps.toFixed(1)} last 30 frame FPS average<br />
+        {#if hasDisplayCounter}LCD displayed {displayed} · {displayedFps.toFixed(1)} last 30 frame FPS average{/if}
       </p>
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
