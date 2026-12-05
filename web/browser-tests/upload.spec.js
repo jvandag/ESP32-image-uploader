@@ -116,6 +116,24 @@ test('video releases the camera after 15 minutes', async ({ page }) => {
   expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('ended');
 });
 
+test('a failed video upload leaves the camera preview active', async ({ page }) => {
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    window.testCamera = canvas.captureStream();
+    canvas.getContext('2d').fillRect(0, 0, 1, 1);
+    navigator.mediaDevices.getUserMedia = async () => window.testCamera;
+  });
+  await page.route('**/api/image?**', route => route.fulfill({ status: 503, json: { error: 'ESP32 is offline.' } }));
+  await page.getByText('Video mode', { exact: true }).click();
+  await page.getByRole('button', { name: 'Start video' }).click();
+  await expect(page.getByRole('alert')).toHaveText('ESP32 is offline.');
+  await expect(page.locator('video')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Retry ESP32 connection' })).toBeEnabled();
+  expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('live');
+  await page.getByRole('button', { name: 'Stop video' }).click();
+  expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('ended');
+});
+
 for (const depth of [16, 24]) {
   // Reuse the complete UI flow for both formats on desktop and mobile (the two
   // projects in playwright.config.js). The assertions inspect outgoing bytes,

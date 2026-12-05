@@ -1,13 +1,23 @@
 import { DurableObject } from 'cloudflare:workers';
 import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from '../web/src/cameraSession.js';
 
-const FRAME_BYTES = 4 + 320 * 320 * 2;
+const PIXELS = 320 * 320;
 const PROTOCOL = 'esp32-camera-v1';
 const CLASSES = ['bird', 'cat', 'dog', 'horse'];
 const TOKEN = /^[a-f0-9]{64}$/;
 const LEASE_TIMEOUT_MS = 8000;
 const ACQUIRE = 1, RELEASE = 2, GRANTED = 3, DENIED = 4;
 const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends.';
+
+function validImage(message) {
+  if (!(message instanceof ArrayBuffer) || message.byteLength < 6) return false;
+  const bytes = new Uint8Array(message);
+  const format = bytes[4], animal = bytes[5], size = bytes.length - 6;
+  if (animal > 3 && !(animal === 255 && format === 16)) return false;
+  if (format === 0) return size >= 4 && size <= PIXELS * 3 && bytes[6] === 255 && bytes[7] === 216 &&
+    bytes.at(-2) === 255 && bytes.at(-1) === 217;
+  return (format === 16 || format === 24) && size === PIXELS * format / 8;
+}
 
 function leasePacket(action, id) {
   const packet = new DataView(new ArrayBuffer(5));
@@ -48,7 +58,7 @@ export default {
       if (!matches(request.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1], env.DEVICE_TOKEN)) {
         return new Response('Forbidden', { status: 403 });
       }
-      if (request.headers.get('X-Camera-Protocol') !== '2') {
+      if (request.headers.get('X-Camera-Protocol') !== '3') {
         return new Response('ESP32 firmware update required', { status: 426 });
       }
     }
@@ -133,8 +143,8 @@ export class CameraRelay extends DurableObject {
         this.stopPhone(socket, this.expiryMessage(sender));
         return;
       }
-      if (!(message instanceof ArrayBuffer) || message.byteLength !== FRAME_BYTES) {
-        socket.close(1003, 'Expected one RGB565 frame');
+      if (!validImage(message)) {
+        socket.close(1003, 'Invalid image payload');
         return;
       }
       const device = this.socket('device');
@@ -148,7 +158,7 @@ export class CameraRelay extends DurableObject {
         return;
       }
       // Store ownership on the device socket so an old receipt cannot reach a new browser.
-      device.serializeAttachment({ ...state, pending: { id, owner: sender.connection, since: Date.now() } });
+      device.serializeAttachment({ ...state, pending: { id, owner: sender.connection, since: Date.now(), size: message.byteLength - 6 } });
       device.send(message);
       return;
     }
@@ -182,7 +192,7 @@ export class CameraRelay extends DurableObject {
     if (phone?.deserializeAttachment().connection !== sender.pending.owner) return;
     const [, , , , status, classification, displayed] = new Uint8Array(message);
     const result = status & 1
-      ? { id, ok: true, classification: CLASSES[classification] ?? null, videoDisplayed: status & 2 ? displayed : null }
+      ? { id, ok: true, spiBytes: sender.pending.size, classification: CLASSES[classification] ?? null, videoDisplayed: status & 2 ? displayed : null }
       : { id, ok: false, error: 'ESP32 could not deliver the frame. Check the FPGA and serial log.' };
     phone.send(JSON.stringify(result));
   }

@@ -209,7 +209,7 @@ The browser tests use installed Microsoft Edge and exercise desktop and mobile l
 
 ## Cloudflare deployment
 
-The Cloudflare build serves the live camera page and a WebSocket relay for one ESP32 and one browser at a time. The ESP32 joins an internet-connected Wi-Fi network and opens an outbound connection to Cloudflare. It grants the relay permission for one browser session. Once granted, the browser sends one 320 × 320 RGB565 frame at a time and waits for its matching FPGA receipt. The relay releases permission when the browser stops, disconnects, or reaches 15 minutes. Local uploads are paused while the ESP32 holds a hosted session.
+The Cloudflare build serves the photo uploader and live camera page through a WebSocket relay for one ESP32 and one browser at a time. The ESP32 joins an internet-connected Wi-Fi network and grants permission for one browser session. In **Upload picture**, crop the image and choose JPEG with adjustable quality, or disable JPEG to use RGB565 or RGB888. **Video mode** sends one 320 × 320 RGB565 frame at a time after each matching FPGA receipt. The preview stays on when the ESP32 is unavailable. Use **Retry ESP32 connection** to start sending without reopening the camera. The relay releases permission when the browser stops, disconnects, or reaches 15 minutes. Local uploads are paused while the ESP32 holds a hosted session.
 
 ### Deploy the `prod` branch
 
@@ -223,7 +223,7 @@ The checked-in [Wrangler configuration](wrangler.jsonc) sets `PUBLIC_CAMERA` to 
 ### Configure the ESP32
 
 1. Configure station Wi-Fi and Cloudflare in the same Git-ignored `include/secrets.h`. Use `include/secrets.example.h` as a template. Set `CLOUD_URL` to `wss://camera.example.com/api/device`, set `CLOUD_DEVICE_TOKEN` to the Worker `DEVICE_TOKEN`, and set `CLOUD_ROOT_CA` to the PEM root CA that validates the certificate served at that hostname. Use the root from the issuing CA's repository. Check the live certificate chain because the issuer can vary by hostname. Uncomment `#define ESP32_CLOUD_CAMERA_ENABLED 1` once configured. The ESP32 synchronizes its clock using NTP before opening the TLS connection.
-2. Rebuild and upload the firmware for your board. The Worker requires firmware with the session permission protocol. With the current `ddr2_test` MicroBlaze app running, check for `[cloud] connected` in the ESP32's 115200-baud serial log. From a phone on cellular, open the HTTPS hostname, enter the camera access key if prompted, and select **Start video**. Check that a prediction appears and the FPGA LCD follows the camera. Start from a second phone while the first is streaming and verify that it reports the ESP32 is in use.
+2. Rebuild and upload the firmware for your board. The Worker requires firmware with support for hosted photo uploads and session permission. With the current `ddr2_test` MicroBlaze app running, check for `[cloud] connected` in the ESP32's 115200-baud serial log. From a phone on cellular, open the HTTPS hostname, enter the camera access key if prompted, and select **Start video**. Check that a prediction appears and the FPGA LCD follows the camera. Start from a second phone while the first is streaming and verify that it reports the ESP32 is in use.
 
 For a local Cloudflare bundle check, run `npm run build:cloud --prefix web` followed by `npm run deploy:cloud --prefix web -- --dry-run`.
 

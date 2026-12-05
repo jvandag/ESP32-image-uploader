@@ -1,20 +1,21 @@
 <script>
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy } from 'svelte';
   import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from './cameraSession.js';
   import { encodePixels, OUTPUT_SIZE } from './image.js';
   import { connectCloudCamera } from './cloudCamera.js';
 
-  let { hosted = false } = $props();
-  let accessKey = $state('');
-  let requiresAccessKey = $state(null);
+  let { hosted = false, requiresAccessKey = null, accessKey = '' } = $props();
 
   let video;
   let camera;
   let session;
+  let connection;
+  let retryTransmission;
   let cancelPendingFrame;
   let sessionTimer;
   let starting = $state(false);
   let running = $state(false);
+  let previewing = $state(false);
   let frames = $state(0);
   let acceptedFps = $state(0);
   let displayed = $state(0);
@@ -23,43 +24,30 @@
   let error = $state('');
   let lastFrameClass = $state('');
 
-  onMount(() => {
-    if (!hosted) return;
-    const controller = new AbortController();
-    fetch('/api/camera-config', {
-      cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
-    }).then(async response => {
-      if (!response.ok) throw new Error();
-      const config = await response.json();
-      if (typeof config?.requiresAccessKey !== 'boolean') throw new Error();
-      requiresAccessKey = config.requiresAccessKey;
-    }).catch(() => {
-      if (!controller.signal.aborted) error = 'Camera settings are unavailable. Reload the page to try again.';
-    });
-    return () => controller.abort();
-  });
+  function disconnect(errorMessage) {
+    connection?.abort();
+    connection = undefined;
+    starting = running = false;
+    error = errorMessage;
+  }
 
   function stop() {
     clearTimeout(sessionTimer);
     session?.abort();
     session = undefined;
+    connection?.abort();
+    connection = retryTransmission = undefined;
     cancelPendingFrame?.();
     cancelPendingFrame = undefined;
     camera?.getTracks().forEach(track => track.stop());
     camera = undefined;
     if (video) video.srcObject = null;
-    starting = running = false;
+    starting = running = previewing = false;
   }
 
   async function start() {
-    if (hosted && requiresAccessKey === null) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       error = 'Open the camera page over HTTPS or on localhost to use the camera.';
-      return;
-    }
-    const token = requiresAccessKey ? accessKey.trim() : '';
-    if (requiresAccessKey && !/^[a-f0-9]{64}$/.test(token)) {
-      error = 'Enter the camera access key.';
       return;
     }
     const controller = new AbortController();
@@ -93,6 +81,7 @@
         stop();
       });
       video.srcObject = stream;
+      previewing = true;
       await video.play();
       if (signal.aborted) return;
 
@@ -100,6 +89,29 @@
       canvas.width = canvas.height = OUTPUT_SIZE;
       const context = canvas.getContext('2d', { willReadFrequently: true, alpha: false });
       if (!context) throw new Error('Your browser does not support video frame processing.');
+      retryTransmission = () => transmit(canvas, context, controller.signal, expiresAt, expireSession);
+      void retryTransmission();
+    } catch (e) {
+      if (signal.aborted) return;
+      error = e.name === 'NotAllowedError' ? 'Camera access was denied. Allow it in your browser and try again.' : e.message;
+      stop();
+    }
+  }
+
+  async function transmit(canvas, context, cameraSignal, expiresAt, expireSession) {
+    const token = requiresAccessKey ? accessKey.trim() : '';
+    if (hosted && (requiresAccessKey === null || (requiresAccessKey && !/^[a-f0-9]{64}$/.test(token)))) {
+      disconnect(requiresAccessKey === null ? 'Relay settings are unavailable. Reload the page to try again.' : 'Enter the camera access key.');
+      return;
+    }
+    connection = new AbortController();
+    const signal = AbortSignal.any([cameraSignal, connection.signal]);
+    starting = true;
+    error = '';
+    frames = acceptedFps = displayed = displayedFps = 0;
+    hasDisplayCounter = false;
+    lastFrameClass = '';
+    try {
       const sendCloud = hosted ? await connectCloudCamera(token, signal) : null;
       const status = hosted ? null : await fetch('/api/status', {
         signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]), cache: 'no-store',
@@ -169,16 +181,14 @@
           void sendFrame();
         } catch (e) {
           if (signal.aborted) return;
-          error = e.name === 'TimeoutError' ? 'The video frame timed out. Check the ESP32 and FPGA.' : e.message;
-          stop();
+          disconnect(e.name === 'TimeoutError' ? 'The video frame timed out. Check the ESP32 and FPGA.' : e.message);
         }
       }
 
       void sendFrame();
     } catch (e) {
       if (signal.aborted) return;
-      error = e.name === 'NotAllowedError' ? 'Camera access was denied. Allow it in your browser and try again.' : e.message;
-      stop();
+      disconnect(e.message);
     }
   }
 
@@ -189,15 +199,15 @@
   <section class="panel" aria-label="Video controls">
     <h2>Live video</h2>
     <p class="hint">Center your subject in the camera preview. The FPGA will show the video and predicted class on the LCD.</p>
-    {#if requiresAccessKey && !starting && !running}
-      <label>Camera access key <input type="password" autocomplete="off" bind:value={accessKey} /></label>
-    {/if}
-    {#if starting || running}
-      <button type="button" class="secondary" onclick={stop}>{starting ? 'Cancel camera' : 'Stop video'}</button>
+    {#if starting || previewing}
+      <button type="button" class="secondary" onclick={stop}>{previewing ? 'Stop video' : 'Cancel camera'}</button>
+      {#if previewing && !starting && !running}
+        <button type="button" class="primary" onclick={() => retryTransmission?.()}>Retry ESP32 connection</button>
+      {/if}
     {:else}
-      <button type="button" class="primary" disabled={hosted && requiresAccessKey === null} onclick={start}>Start video</button>
+      <button type="button" class="primary" onclick={start}>Start video</button>
     {/if}
-    {#if starting}<p class="status" role="status">Waiting for the camera…</p>{/if}
+    {#if starting}<p class="status" role="status">{previewing ? 'Connecting to the ESP32…' : 'Waiting for the camera…'}</p>{/if}
     {#if running && !frames}<p class="status" role="status">Sending the first frame…</p>{/if}
     {#if lastFrameClass}<p class="status">Latest frame <strong class="prediction">{lastFrameClass}</strong></p>{/if}
     {#if frames}
@@ -213,8 +223,8 @@
     <h2>Camera preview</h2>
     <!-- The preview is muted and contains only a camera video track. -->
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video bind:this={video} muted playsinline hidden={!running}></video>
-    {#if !running}<p class="hint">Start video to show your camera here.</p>{/if}
+    <video bind:this={video} muted playsinline hidden={!previewing}></video>
+    {#if !previewing}<p class="hint">Start video to show your camera here.</p>{/if}
   </section>
 </div>
 

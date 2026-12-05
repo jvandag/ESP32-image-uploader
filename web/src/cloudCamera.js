@@ -34,12 +34,14 @@ export async function connectCloudCamera(token, signal) {
     const hello = await receive(socket, signal, 10000);
     if (hello?.ready !== true) throw new Error(hello?.error || 'ESP32 is unavailable.');
     let id = 0;
-    return async pixels => {
+    return async (pixels, format = 16, animal = 255) => {
       if (socket.readyState !== WebSocket.OPEN) throw new Error('Relay connection closed. Start video again.');
-      const frame = new Uint8Array(4 + pixels.byteLength);
+      const frame = new Uint8Array(6 + pixels.byteLength);
       const frameId = ++id >>> 0;
       new DataView(frame.buffer).setUint32(0, frameId);
-      frame.set(pixels, 4);
+      frame[4] = format;
+      frame[5] = animal;
+      frame.set(pixels, 6);
       const result = await receive(socket, signal, 25000, frame);
       if (result?.id == null && result?.error) throw new Error(result.error);
       if (result?.id !== frameId) throw new Error('Unexpected relay receipt.');

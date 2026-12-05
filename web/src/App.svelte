@@ -3,6 +3,7 @@
   // the pixel math, while the ESP32 owns SPI delivery and receipt verification.
   import { onMount } from 'svelte';
   import LiveVideo from './LiveVideo.svelte';
+  import { connectCloudCamera } from './cloudCamera.js';
   import { MAX_FILE_BYTES, cropRectangle, prepareImage, validateDimensions } from './image.js';
 
   // These IDs are protocol values, not UI positions. Keep them synchronized
@@ -17,6 +18,7 @@
   let jpeg = $state(false), quality = $state(95), jpegAvailable = $state(false);
   let preparing = $state(false);
   const hosted = import.meta.env.MODE === 'cloud';
+  let requiresAccessKey = $state(null), accessKey = $state('');
   let inputMode = $state(hosted ? 'video' : 'photo');
   let x = $state(50), y = $state(50), depth = $state(16), animal = $state(1);
   // cropped selects edit vs preview mode; prepared holds {bytes,preview}.
@@ -63,7 +65,17 @@
   });
 
   onMount(() => {
-    if (hosted) return;
+    if (hosted) {
+      jpegAvailable = true;
+      const controller = new AbortController();
+      fetch('/api/camera-config', { cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) })
+        .then(async response => {
+          if (!response.ok) throw new Error();
+          const config = await response.json();
+          if (typeof config?.requiresAccessKey === 'boolean') requiresAccessKey = config.requiresAccessKey;
+        }).catch(() => {});
+      return () => { controller.abort(); if (source) URL.revokeObjectURL(source); };
+    }
     // A one-time, best-effort status probe. Failure does not disable local
     // editing: users can crop offline and connect to the ESP32 before Submit.
     const controller = new AbortController();
@@ -126,6 +138,24 @@
     const form = new FormData();
     const jpegBlob = prepared.blob;
     const body = jpegBlob ?? new Blob([prepared.bytes], { type: 'application/octet-stream' });
+    if (hosted) {
+      const token = requiresAccessKey ? accessKey.trim() : '';
+      if (requiresAccessKey === null || (requiresAccessKey && !/^[a-f0-9]{64}$/.test(token))) {
+        busy = false;
+        error = requiresAccessKey === null ? 'Relay settings are unavailable. Reload the page to try again.' : 'Enter the camera access key.';
+        return;
+      }
+      const controller = new AbortController();
+      const started = performance.now();
+      connectCloudCamera(token, controller.signal).then(async send => {
+        const result = await send(new Uint8Array(await body.arrayBuffer()), jpegBlob ? 0 : depth, animal);
+        if (!result.ok) throw new Error(result.error || 'The device could not forward the image.');
+        lastPhotoClass = result.classification ?? 'Unavailable';
+        message = `FPGA responded in ${(performance.now() - started).toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.`;
+      }).catch(e => { error = e.message || 'Unexpected response from the ESP32.'; })
+        .finally(() => { controller.abort(); busy = false; });
+      return;
+    }
     form.append('image', body, jpegBlob ? 'image.jpg' : 'image.rgb');
     const format = jpegBlob ? `format=jpeg&bytes=${body.size}` : `depth=${depth}`;
     const request = new XMLHttpRequest();
@@ -170,19 +200,22 @@
   <section class="intro">
     <p class="eyebrow">ESP32 ANIMAL CLASSIFIER</p>
     <h1>Animal classifier</h1>
-    <p>{hosted ? 'Send live video to the FPGA.' : 'Upload a photo or send live video to the FPGA.'}</p>
+    <p>Upload a photo or send live video to the FPGA.</p>
   </section>
 
-  {#if !hosted}<fieldset class="input-modes" disabled={busy}>
+  <fieldset class="input-modes" disabled={busy}>
     <legend>Input mode</legend>
     <div class="animals">
       <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Upload picture</label>
       <label class:chosen={inputMode === 'video'}><input type="radio" name="input-mode" value="video" bind:group={inputMode} />Video mode</label>
     </div>
-  </fieldset>{/if}
+  </fieldset>
+  {#if requiresAccessKey}
+    <label>Camera access key <input type="password" autocomplete="off" bind:value={accessKey} /></label>
+  {/if}
 
   {#if inputMode === 'video'}
-    <LiveVideo {hosted} />
+    <LiveVideo {hosted} {requiresAccessKey} {accessKey} />
   {:else}
   <div class="workspace">
     <!-- The left panel follows three states: choose a file, adjust the square,
@@ -246,7 +279,10 @@
       <div aria-live="polite" aria-atomic="true">
         <!-- Announce status updates accessibly without moving keyboard focus.
              Upload progress and downstream SPI verification are separate phases. -->
-        {#if busy}<p class="status">{progress < 100 ? `Uploading… ${progress}%` : 'Upload complete. Sending over SPI and checking receipt…'}</p><progress value={progress} max="100" aria-label="Upload progress"></progress>{/if}
+        {#if busy}
+          {#if hosted}<p class="status">Waiting for the FPGA receipt…</p>
+          {:else}<p class="status">{progress < 100 ? `Uploading… ${progress}%` : 'Upload complete. Sending over SPI and checking receipt…'}</p><progress value={progress} max="100" aria-label="Upload progress"></progress>{/if}
+        {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         {#if message}<p class="success">{message}</p>{/if}
         {#if lastPhotoClass}<p class="status">Last submitted photo <strong class="prediction">{lastPhotoClass}</strong></p>{/if}

@@ -15,8 +15,9 @@
 
 namespace {
 constexpr size_t IdBytes = 4;
-constexpr size_t PixelBytes = 320 * 320 * 2;
-constexpr size_t FrameBytes = IdBytes + PixelBytes;
+constexpr size_t Pixels = 320 * 320;
+constexpr size_t HeaderBytes = IdBytes + 2;
+constexpr size_t MaxFrameBytes = HeaderBytes + Pixels * 3;
 constexpr uint8_t Acquire = 1, Release = 2, Granted = 3, Denied = 4;
 esp_websocket_client_handle_t client;
 SemaphoreHandle_t mutex;
@@ -82,13 +83,14 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
   xSemaphoreTake(mutex, portMAX_DELAY);
   if (part.payload_len == static_cast<int>(sizeof(leasePacket))) {
     receiveLease(part);
-  } else if (part.payload_len == static_cast<int>(FrameBytes) && activeLease && !pending && !processing) {
+  } else if (part.payload_len >= static_cast<int>(HeaderBytes) && part.payload_len <= static_cast<int>(MaxFrameBytes) &&
+             activeLease && !pending && !processing) {
     const auto offset = static_cast<size_t>(part.payload_offset);
     if (offset == 0) received = 0;
     if (offset == received) {
       memcpy(frame + offset, part.data_ptr, part.data_len);
       received += part.data_len;
-      pending = received == FrameBytes;
+      pending = received == static_cast<size_t>(part.payload_len);
     }
   }
   xSemaphoreGive(mutex);
@@ -119,7 +121,7 @@ void startCloudCamera() {
   // Require an accurate clock before attempting TLS certificate validation.
   configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
   mutex = xSemaphoreCreateMutex();
-  frame = static_cast<uint8_t*>(heap_caps_malloc(FrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  frame = static_cast<uint8_t*>(heap_caps_malloc(MaxFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!mutex || !frame) {
     if (mutex) vSemaphoreDelete(mutex);
     free(frame);
@@ -144,7 +146,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1735689600) return;
     if (nextAttempt && static_cast<int32_t>(millis() - nextAttempt) < 0) return;
     nextAttempt = millis() + 10000;
-    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 2\r\n";
+    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 3\r\n";
     esp_websocket_client_config_t config{};
     config.uri = secrets::CLOUD_URL;
     config.headers = authorization.c_str();
@@ -186,12 +188,21 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   pending = false;
   processing = true;
   memcpy(receipt, frame, IdBytes);
+  const size_t size = received - HeaderBytes;
+  const uint8_t format = frame[4], animal = frame[5];
+  const uint8_t* pixels = frame + HeaderBytes;
   xSemaphoreGive(mutex);
 
   // SPI stays on the Arduino loop, alongside the existing HTTP upload handler.
   String error;
   uint32_t payloadUs = 0;
-  const bool ok = spiReady && link.sendImage(frame + IdBytes, PixelBytes, 16, SpiLink::kVideoLabel, error, payloadUs);
+  const bool validAnimal = animal < 4 || (animal == SpiLink::kVideoLabel && format == 16);
+  const bool validJpeg = format == 0 && size >= 4 && size <= kMaxJpegBytes &&
+    pixels[0] == 255 && pixels[1] == 216 && pixels[size - 2] == 255 && pixels[size - 1] == 217;
+  const bool validRaw = (format == 16 || format == 24) && size == Pixels * format / 8;
+  const bool ok = spiReady && validAnimal && (validJpeg || validRaw) && (validJpeg
+    ? link.sendJpeg(pixels, size, animal, error, payloadUs)
+    : link.sendImage(pixels, size, format, animal, error, payloadUs));
   if (!ok) Serial.printf("[cloud] FPGA delivery failed: %s\n", spiReady ? error.c_str() : "SPI unavailable");
   const int displayed = ok ? link.displayedVideoCount() : -1;
   receipt[4] = ok ? (displayed >= 0 ? 3 : 1) : 0;
