@@ -111,11 +111,11 @@ test('taking a picture opens the device camera and releases it after capture', a
     };
   });
   const camera = page.getByRole('combobox', { name: 'Camera' });
-  await expect(camera).toHaveValue(testInfo.project.use.isMobile ? 'user' : '');
+  await expect(camera).toHaveValue(testInfo.project.use.isMobile ? 'environment' : '');
   if (!testInfo.project.use.isMobile) await camera.selectOption('user');
   await page.getByRole('button', { name: 'Take a picture' }).click();
   await expect(page.locator('video[aria-label="Photo camera preview"]')).toBeVisible();
-  expect(await page.evaluate(() => window.testFacing)).toEqual({ exact: 'user' });
+  expect(await page.evaluate(() => window.testFacing)).toEqual({ exact: testInfo.project.use.isMobile ? 'environment' : 'user' });
   await page.getByRole('button', { name: 'Capture photo' }).click();
   await expect(page.getByRole('button', { name: 'Use this crop' })).toBeVisible();
   expect(await page.evaluate(() => window.testPhotoCamera.getVideoTracks()[0].readyState)).toBe('ended');
@@ -135,11 +135,11 @@ test('video releases the camera after 15 minutes', async ({ page }, testInfo) =>
   await page.route('**/api/image?**', route => route.fulfill({ json: { ok: true } }));
   await page.getByText('Video mode', { exact: true }).click();
   const camera = page.getByRole('combobox', { name: 'Camera' });
-  await expect(camera).toHaveValue(testInfo.project.use.isMobile ? 'user' : '');
+  await expect(camera).toHaveValue(testInfo.project.use.isMobile ? 'environment' : '');
   if (!testInfo.project.use.isMobile) await camera.selectOption('user');
   await page.getByRole('button', { name: 'Start video' }).click();
   await expect(page.getByRole('button', { name: 'Stop video' })).toBeVisible();
-  expect(await page.evaluate(() => window.testFacing)).toEqual({ exact: 'user' });
+  expect(await page.evaluate(() => window.testFacing)).toEqual({ exact: testInfo.project.use.isMobile ? 'environment' : 'user' });
   await page.clock.fastForward(15 * 60 * 1000);
   await expect(page.getByRole('alert')).toContainText('Video stopped after 15 minutes');
   await expect(page.getByRole('button', { name: 'Start video' })).toBeEnabled();

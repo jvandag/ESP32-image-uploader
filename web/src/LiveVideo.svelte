@@ -261,7 +261,7 @@
         <button type="button" class="primary" onclick={() => retryTransmission?.()}>Retry ESP32 connection</button>
       {/if}
     {:else}
-      <label>Camera
+      <label class="camera-picker">Camera
         <select bind:value={facing}>
           <option value="">Automatic</option>
           <option value="user">Front</option>

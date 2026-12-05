@@ -22,27 +22,27 @@ body {
   margin: 0;
 }
 
-button,input {
+button,input,select {
   font: inherit;
 }
 
-button,label,input {
+button,label,input,select {
   touch-action: manipulation;
 }
 
-button,input[type=range],input[type=file] {
+button,input[type=range],input[type=file],select {
   cursor: pointer;
 }
 
 /* Keyboard focus remains visible even where native inputs are visually hidden.
    Disabled styling supplements the actual HTML disabled state; it does not enforce it. */
 
-button:focus-visible,input:focus-visible,.upload:focus-within {
+button:focus-visible,input:focus-visible,select:focus-visible,.upload:focus-within {
   outline: 3px solid #86e6cc;
   outline-offset: 5px;
 }
 
-button:disabled,input:disabled,.disabled {
+button:disabled,input:disabled,select:disabled,.disabled {
   cursor: wait;
   opacity: .55;
 }
@@ -294,10 +294,27 @@ input[type=range] {
   background: #acf7e1;
 }
 
-.secondary {
+.secondary,.camera-picker select {
   background: #263846;
   color: #e5f0f5;
   border: 1px solid #516474;
+}
+
+.camera-picker {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.camera-picker select {
+  width: 100%;
+  min-height: 44px;
+  border-radius: 9px;
+  padding: 10px 16px;
+}
+
+.camera-picker select:hover:enabled {
+  border-color: #8be3c9;
 }
 
 /* Place 16/24-bit endpoint labels directly beneath the two-position depth slider. */

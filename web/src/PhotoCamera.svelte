@@ -84,7 +84,7 @@
   <button type="button" class="primary" disabled={!ready || capturing} onclick={capture}>Capture photo</button>
   <button type="button" class="secondary" onclick={close}>Cancel camera</button>
 {:else}
-  <label>Camera
+  <label class="camera-picker">Camera
     <select bind:value={facing} {disabled}>
       <option value="">Automatic</option>
       <option value="user">Front</option>
