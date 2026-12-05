@@ -5,8 +5,8 @@
 namespace secrets {
 // Station credentials: try joining this router for up to 15 seconds. An empty
 // SSID skips that attempt; a failed attempt falls back to the AP configured below.
-constexpr char WIFI_SSID[] = "FBI Surveillance Van";
-constexpr char WIFI_PASSWORD[] = "704freecandy!";
+constexpr char WIFI_SSID[] = "";
+constexpr char WIFI_PASSWORD[] = "";
 constexpr char HOSTNAME[] = "animal-uploader";
 // HOSTNAME above identifies the device on the LAN and in its .local mDNS name.
 // AP settings below create the fallback network. Its password must contain at

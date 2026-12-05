@@ -1,15 +1,14 @@
 /**
- * ESP32 application entry point and HTTP-to-SPI bridge.
+ * ESP32 application entry point and Wi-Fi-to-SPI bridge.
  *
  * The browser does the expensive work: decode, crop, resize, and color packing.
  * This firmware receives an already packed 320x320 pixel array, checks its
  * metadata/length, and passes those bytes unchanged to SpiLink. LittleFS holds
  * only the static website; a submitted photograph exists only in RAM.
  *
- * WebServer handles one request synchronously. Upload callbacks, the final
- * route handler, and idle SPI polling therefore share state without threads or
- * locks. Introducing an asynchronous web server would require revisiting that
- * assumption and giving each request its own upload buffer/state.
+ * The Arduino loop owns HTTP and SPI. A separate task reassembles UDP frames
+ * and hands them to the loop for delivery. The two receive paths share a
+ * single image reservation.
  */
 #include <Arduino.h>
 #include <ESPmDNS.h>
@@ -18,6 +17,10 @@
 #include <WiFi.h>
 #include "esp_heap_caps.h"
 #include "SpiLink.h"
+#include "UdpUpload.h"
+#if UPLOADER_WEBRTC
+#include "WebRtcPrototype.h"
+#endif
 
 // A private, Git-ignored header can override Wi-Fi defaults. The example header
 // provides a working access-point configuration for a clean checkout.
@@ -33,6 +36,12 @@ SpiLink fpgaLink;
 // Keep failures visible through HTTP rather than formatting flash or hanging at
 // startup if the filesystem or SPI initialization fails.
 bool filesystemReady = false, spiReady = false;
+bool udpReady = false, httpReserved = false;
+bool webRtcReady = false;
+IPAddress companionAddress;
+uint16_t companionPort = 0;
+uint32_t companionLastSeen = 0;
+constexpr uint32_t kCompanionLeaseMs = 15000;
 // One bounded pixel allocation belongs to the current multipart request.
 // expectedBytes excludes HTTP boundaries and file headers: it is raw pixels.
 uint8_t* uploadPixels = nullptr;
@@ -45,6 +54,7 @@ uint32_t receiveStartedUs = 0, receivedUs = 0;
 // complete becomes true only after the final file chunk has the exact length.
 bool uploadComplete = false, uploadStarted = false;
 String uploadError;
+int uploadErrorStatus = 400;
 
 // Release ownership and reset request bookkeeping. free(nullptr) is allowed,
 // making this safe on success, allocation failure, and aborted uploads alike.
@@ -54,6 +64,10 @@ void releaseUpload() {
   uploadPixels = nullptr;
   uploadBytes = expectedBytes = 0;
   uploadStarted = uploadComplete = false;
+  if (httpReserved) {
+    httpReserved = false;
+    releaseImageUpload();
+  }
 }
 
 // Record the first-stage failure and stop storing incoming bytes. WebServer may
@@ -78,6 +92,13 @@ void receiveUpload() {
     uploadStarted = true;
     receiveStartedUs = micros();
     uploadError = "";
+    uploadErrorStatus = 400;
+    httpReserved = reserveImageUpload();
+    if (!httpReserved) {
+      uploadErrorStatus = 409;
+      failUpload("Another image upload is in progress.");
+      return;
+    }
     const String depth = server.arg("depth"), animal = server.arg("animal");
     const String format = server.arg("format");
     uploadJpeg = format == "jpeg";
@@ -116,12 +137,6 @@ void receiveUpload() {
     receivedUs = micros();
     uploadComplete = uploadPixels && uploadBytes == expectedBytes && !uploadError.length();
     if (!uploadComplete && !uploadError.length()) failUpload("Incomplete image payload.");
-    if (uploadComplete && uploadJpeg &&
-        (uploadPixels[0] != 0xff || uploadPixels[1] != 0xd8 ||
-         uploadPixels[uploadBytes - 2] != 0xff || uploadPixels[uploadBytes - 1] != 0xd9)) {
-      uploadComplete = false;
-      failUpload("Invalid JPEG markers.");
-    }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
     // A disconnected phone must not leave a large allocation behind.
     failUpload("Upload aborted.");
@@ -130,52 +145,79 @@ void receiveUpload() {
 }
 
 // Centralize the JSON error shape used by the browser's onload handler.
-void respondError(int code, const String& error) {
+String errorJson(const String& error) {
   // Fixed application messages only, containing no user-supplied text.
-  server.send(code, "application/json", "{\"ok\":false,\"error\":\"" + error + "\"}");
+  return "{\"ok\":false,\"error\":\"" + error + "\"}";
 }
 
-// Invoked after WebServer finishes parsing the POST body. Keeping SPI here,
-// after validation, prevents an interrupted HTTP request from starting a
-// partially filled FPGA image. This route blocks until receipt or timeout.
-void finishUpload() {
-  if (!uploadComplete || uploadError.length()) {
-    respondError(400, uploadError.length() ? uploadError : String("Send one complete image file."));
-    releaseUpload(); uploadError = ""; return;
+void addCompanionCors() {
+  const String origin = server.header("Origin");
+  if (origin.startsWith("http://127.0.0.1:") || origin.startsWith("http://localhost:")) {
+    server.sendHeader("Access-Control-Allow-Origin", origin);
+    server.sendHeader("Vary", "Origin");
   }
-  if (!spiReady) { respondError(503, "SPI initialization failed."); releaseUpload(); return; }
-  // Both upload formats pass through unchanged; image work stays in the browser.
-  const size_t spiBytes = expectedBytes;
+}
+
+String deliverImage(const uint8_t* pixels, size_t spiBytes, bool jpeg, int depth, int animal,
+                    uint32_t receiveStart, uint32_t receiveEnd, const char* transport, int& status) {
+  if (jpeg && (spiBytes < 4 || pixels[0] != 0xff || pixels[1] != 0xd8 ||
+               pixels[spiBytes - 2] != 0xff || pixels[spiBytes - 1] != 0xd9)) {
+    status = 400;
+    return errorJson("Invalid JPEG markers.");
+  }
+  if (!spiReady) {
+    status = 503;
+    return errorJson("SPI initialization failed.");
+  }
+  // Image bytes pass through unchanged; image work stays in the browser.
   String error;
   // sendImage verifies capability, performs FIFO-controlled transmission, and
-  // compares the FPGA's receipt CRC/count. A successful HTTP upload alone is
+  // compares the FPGA's receipt CRC/count. A successful Wi-Fi upload alone is
   // insufficient for ok=true. The browser waits through this second stage.
   const uint32_t spiStartUs = micros();
   uint32_t payloadUs = 0;
-  const bool ok = uploadJpeg
-      ? fpgaLink.sendJpeg(uploadPixels, spiBytes, uploadAnimal, error, payloadUs)
-      : fpgaLink.sendImage(uploadPixels, spiBytes, uploadDepth, uploadAnimal, error, payloadUs);
+  const bool ok = jpeg
+      ? fpgaLink.sendJpeg(pixels, spiBytes, animal, error, payloadUs)
+      : fpgaLink.sendImage(pixels, spiBytes, depth, animal, error, payloadUs);
   const uint32_t finishedUs = micros();
-  const double rxMs = (receivedUs - receiveStartedUs) / 1000.0;
+  const double rxMs = (receiveEnd - receiveStart) / 1000.0;
   const double spiMs = (finishedUs - spiStartUs) / 1000.0;
   const double payloadMs = payloadUs / 1000.0;
-  const double totalMs = (finishedUs - receiveStartedUs) / 1000.0;
-  Serial.printf("[upload] %s %u B %s, HTTP receive %.3f ms, SPI payload %.3f ms, "
+  const double totalMs = (finishedUs - receiveStart) / 1000.0;
+  Serial.printf("[upload] %s %u B %s, %s receive %.3f ms, SPI payload %.3f ms, "
                 "SPI delivery (through FPGA reply) %.3f ms, total %.3f ms\n",
-                uploadJpeg ? "JPEG" : uploadDepth == 16 ? "RGB565" : "RGB888",
+                jpeg ? "JPEG" : depth == 16 ? "RGB565" : "RGB888",
                 static_cast<unsigned>(spiBytes), ok ? "verified" : "failed",
-                rxMs, payloadMs, spiMs, totalMs);
-  releaseUpload();
+                transport, rxMs, payloadMs, spiMs, totalMs);
   // 400 = malformed upload, 503 = unavailable local SPI initialization, and
   // 502 = the downstream FPGA operation failed. Only verified delivery is 200.
   if (ok) {
+    status = 200;
     String response = String("{\"ok\":true,\"spiBytes\":") + spiBytes + ",\"crcVerified\":true";
-    if (!uploadJpeg) response += String(",\"spiDepth\":") + uploadDepth;
-    response += String(",\"httpReceiveMs\":") + String(rxMs, 3) + ",\"spiPayloadMs\":" + String(payloadMs, 3)
+    if (!jpeg) response += String(",\"spiDepth\":") + depth;
+    response += String(transport[0] == 'U' ? ",\"udpReceiveMs\":" : ",\"httpReceiveMs\":") + String(rxMs, 3)
+                + ",\"spiPayloadMs\":" + String(payloadMs, 3)
                 + ",\"spiDeliveryMs\":" + String(spiMs, 3) + ",\"espTotalMs\":" + String(totalMs, 3) + "}";
-    server.send(200, "application/json", response);
+    return response;
   }
-  else respondError(502, error);
+  status = 502;
+  return errorJson(error);
+}
+
+// This runs on the same thread as UDP delivery and idle SPI polling.
+void finishUpload() {
+  addCompanionCors();
+  int status = uploadStarted ? uploadErrorStatus : 400;
+  String response;
+  if (uploadComplete && !uploadError.length()) {
+    response = deliverImage(uploadPixels, expectedBytes, uploadJpeg, uploadDepth, uploadAnimal,
+                            receiveStartedUs, receivedUs, "HTTP", status);
+  } else {
+    response = errorJson(uploadError.length() ? uploadError : String("Send one complete image file."));
+  }
+  releaseUpload();
+  uploadError = "";
+  server.send(status, "application/json", response);
 }
 
 // Prefer a configured infrastructure network. An empty SSID or a connection
@@ -214,13 +256,68 @@ void setup() {
   spiReady = fpgaLink.begin();
   Serial.printf("PSRAM: %u bytes; SPI initialized: %s\n", ESP.getPsramSize(), spiReady ? "yes" : "no");
   connectNetwork();
+  udpReady = startUdpUpload();
+  Serial.printf("UDP image receiver: %s\n", udpReady ? "port 42032" : "unavailable");
+  const char* headers[] = {"Origin", "X-Uploader-Companion"};
+  server.collectHeaders(headers, sizeof(headers) / sizeof(headers[0]));
+#if UPLOADER_WEBRTC
+  webRtcReady = startWebRtcPrototype(server);
+  if (webRtcReady) {
+    server.on("/api/webrtc/http", HTTP_POST, [] {
+      int status = uploadStarted ? uploadErrorStatus : 400;
+      String result;
+      if (uploadComplete && uploadJpeg) {
+        result = jpegBenchmarkReceipt(uploadPixels, uploadBytes, receivedUs - receiveStartedUs);
+        status = result.startsWith("{\"ok\":true") ? 200 : 400;
+      } else {
+        result = errorJson(uploadError.length() ? uploadError : "Send one complete JPEG for the comparison.");
+      }
+      releaseUpload();
+      uploadError = "";
+      server.send(status, "application/json", result);
+    }, receiveUpload);
+  } else {
+    Serial.println("WebRTC prototype could not start.");
+  }
+#endif
   // The small status endpoint lets the web UI show reachability without an
   // upload. fpgaReady requires a valid SPI reply and an idle READY status.
   server.on("/api/status", HTTP_GET, [] {
     const bool ready = spiReady && fpgaLink.ready();
-    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true}");
+    server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") +
+      ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true,\"udpUpload\":" +
+      (udpReady ? "true" : "false") + ",\"webRtcPrototype\":" + (webRtcReady ? "true}" : "false}"));
+  });
+  server.on("/api/companion", HTTP_GET, [] {
+    server.sendHeader("Cache-Control", "no-store");
+    if (!companionPort || millis() - companionLastSeen >= kCompanionLeaseMs) {
+      server.send(200, "application/json", "{}");
+      return;
+    }
+    server.send(200, "application/json", String("{\"companionOrigin\":\"http://") +
+      companionAddress.toString() + ":" + companionPort + "\",\"udpUpload\":" + (udpReady ? "true}" : "false}"));
+  });
+  server.on("/api/companion", HTTP_POST, [] {
+    const String portText = server.header("X-Uploader-Companion");
+    const long port = portText.toInt();
+    if (port < 1 || port > 65535 || portText != String(port) || server.header("Origin").length()) {
+      server.send(400, "application/json", errorJson("Invalid companion registration."));
+      return;
+    }
+    // Advertise the actual connection address, without accepting a URL from
+    // the request. The companion renews the registration while it is running.
+    companionAddress = server.client().remoteIP();
+    companionPort = port;
+    companionLastSeen = millis();
+    server.send(204);
   });
   server.on("/api/image", HTTP_POST, finishUpload, receiveUpload);
+  server.on("/api/image", HTTP_OPTIONS, [] {
+    addCompanionCors();
+    server.sendHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+    server.send(204);
+  });
   // WebServer's final-handler/upload-callback overload connects the two stages:
   // receiveUpload stores each file chunk; finishUpload forwards a complete file.
   server.on("/", HTTP_GET, [] {
@@ -244,6 +341,13 @@ void loop() {
   // WebServer parses the whole request synchronously. Any buffer left here
   // belongs to a malformed/abandoned request whose final handler did not run.
   if (uploadStarted) { releaseUpload(); uploadError = ""; }
+  UdpFrame datagram;
+  if (takeUdpFrame(datagram)) {
+    int status;
+    finishUdpFrame(deliverImage(datagram.bytes, datagram.size, datagram.format == 1,
+                                datagram.format, datagram.animal, datagram.firstPacketUs,
+                                datagram.lastPacketUs, "UDP", status));
+  }
   static uint32_t lastPoll = 0;
   // The ESP32 is the SPI master: even FPGA replies require us to supply clocks.
   // Drain late CLASS messages here after the IMAGE receipt/HTTP response has

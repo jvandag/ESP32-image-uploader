@@ -34,6 +34,88 @@ test('rejects either dimension below 320', async ({ page }) => {
   await expect(page.getByRole('alert')).toContainText('at least 320');
 });
 
+test('companion routes each submission through exactly one selected transport', async ({ page }) => {
+  const directOrigin = 'http://192.168.4.1';
+  await page.route('**/api/companion', route => route.fulfill({ json: { deviceOrigin: directOrigin } }));
+  const requests = [];
+  await page.route(/\/api\/(?:relay\/|udp\/)?image\?/, async route => {
+    const headers = {
+      'access-control-allow-origin': 'http://127.0.0.1:5173',
+      'access-control-allow-methods': 'POST, OPTIONS',
+      'access-control-allow-headers': 'content-type',
+    };
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    const request = route.request();
+    requests.push({ url: request.url(), body: request.postDataBuffer(), type: request.headers()['content-type'] });
+    await route.fulfill({ headers, json: { ok: true, spiBytes: 204800, crcVerified: true } });
+  });
+  await page.reload();
+  await upload(page, 320, 320);
+  await page.getByRole('button', { name: 'Use this crop' }).click();
+  const direct = page.getByRole('radio', { name: 'HTTP direct POST' });
+  await expect(page.getByRole('radio', { name: 'UDP' })).toBeChecked();
+  await page.getByRole('checkbox', { name: 'JPEG compression' }).uncheck();
+  for (const [label, path] of [
+    ['HTTP direct POST', `${directOrigin}/api/image`],
+    ['HTTP via relay', 'http://127.0.0.1:5173/api/relay/image'],
+    ['UDP', 'http://127.0.0.1:5173/api/udp/image'],
+  ]) {
+    const mode = page.getByRole('radio', { name: label });
+    await mode.check();
+    await expect(mode).toBeChecked();
+    await expect(page.locator('input[name=transport]:checked')).toHaveCount(1);
+    const count = requests.length;
+    await page.getByRole('button', { name: 'Submit image' }).click();
+    await expect(page.getByText('Image received by the FPGA', { exact: false })).toBeVisible();
+    expect(requests).toHaveLength(count + 1);
+    const request = requests.at(-1);
+    expect(request.url).toBe(`${path}?depth=16&animal=1`);
+    if (label === 'UDP') {
+      expect(request.type).toBe('application/octet-stream');
+      expect(request.body.length).toBe(204800);
+      await expect(direct).not.toBeChecked();
+    } else {
+      expect(request.type).toMatch(/^multipart\/form-data;/);
+    }
+  }
+});
+
+test('ESP32-hosted page uses the registered companion and reports verified FPGA receipts', async ({ page }) => {
+  const companion = 'http://127.0.0.2:8080';
+  await page.route('**/api/companion', route => route.fulfill({
+    json: { companionOrigin: companion, udpUpload: true },
+  }));
+  const sent = [];
+  await page.route(/\/api\/(?:relay\/|udp\/)?image\?/, async route => {
+    const headers = {
+      'access-control-allow-origin': 'http://127.0.0.1:5173',
+      'access-control-allow-methods': 'POST, OPTIONS',
+      'access-control-allow-headers': 'content-type',
+    };
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    sent.push(route.request().url());
+    await route.fulfill({
+      headers,
+      json: { ok: true, spiBytes: 204800, crcVerified: true },
+    });
+  });
+  await page.reload();
+  await expect(page.getByText('ESP32 connected · FPGA ready')).toBeVisible();
+  await upload(page, 320, 320);
+  await page.getByRole('button', { name: 'Use this crop' }).click();
+  await page.getByRole('checkbox', { name: 'JPEG compression' }).uncheck();
+  for (const mode of ['HTTP direct POST', 'HTTP via relay', 'UDP']) {
+    await page.getByRole('radio', { name: mode }).check();
+    await page.getByRole('button', { name: 'Submit image' }).click();
+    await expect(page.getByText('All 204,800 SPI bytes verified by CRC-32.', { exact: false })).toBeVisible();
+  }
+  expect(sent).toEqual([
+    'http://127.0.0.1:5173/api/image?depth=16&animal=1',
+    `${companion}/api/relay/image?depth=16&animal=1`,
+    `${companion}/api/udp/image?depth=16&animal=1`,
+  ]);
+});
+
 for (const depth of [16, 24]) {
   // Reuse the complete UI flow for both formats on desktop and mobile (the two
   // projects in playwright.config.js). The assertions inspect outgoing bytes,
@@ -66,6 +148,8 @@ for (const depth of [16, 24]) {
     await page.locator('#vertical').fill('100');
     // Exercise the smallest legal square at the far end of both travel ranges.
     await page.getByRole('button', { name: 'Use this crop' }).click();
+    await page.getByRole('radio', { name: 'HTTP direct POST' }).check();
+    await page.getByRole('checkbox', { name: 'JPEG compression' }).uncheck();
     await page.locator('#depth').fill(String(depth));
     await expect(page.locator('.caption')).toContainText(`${depth}-bit`);
     const dimensions = await page.locator('.output img').evaluate(img => ({ width: img.naturalWidth, height: img.naturalHeight }));
@@ -101,6 +185,9 @@ test('device failures do not show success and allow retry', async ({ page }) => 
   await page.route('**/api/image?**', route => route.fulfill({ status: 502, json: { ok: false, error: 'No IMAGE receipt from FPGA.' } }));
   await upload(page, 320, 320);
   await page.getByRole('button', { name: 'Use this crop' }).click();
+  await expect(page.getByRole('radio', { name: 'UDP' })).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Submit image' })).toBeDisabled();
+  await page.getByRole('radio', { name: 'HTTP direct POST' }).check();
   await page.getByRole('button', { name: 'Submit image' }).click();
   await expect(page.getByRole('alert')).toHaveText('No IMAGE receipt from FPGA.');
   await expect(page.locator('.success')).toHaveCount(0);
@@ -126,7 +213,8 @@ test('uploads baseline 4:2:0 JPEG with the selected quality and shows delivery t
 
   await upload(page, 320, 320);
   await page.getByRole('button', { name: 'Use this crop' }).click();
-  await page.getByRole('checkbox', { name: 'JPEG compression' }).check();
+  await page.getByRole('radio', { name: 'HTTP direct POST' }).check();
+  await expect(page.getByRole('checkbox', { name: 'JPEG compression' })).toBeChecked();
   const quality = page.getByLabel('JPEG quality');
   await expect(quality).toHaveValue('95');
   for (const value of [95, 30]) {
@@ -165,4 +253,89 @@ test('uploads baseline 4:2:0 JPEG with the selected quality and shows delivery t
     quantizers.push(segments.get(0xdb)[1]);
   }
   expect(quantizers[0]).toBeLessThan(quantizers[1]);
+});
+
+test('defaults to sending a 95% JPEG over UDP', async ({ page }) => {
+  await page.route('**/api/companion', route => route.fulfill({ json: {
+    companionOrigin: 'http://127.0.0.1:5173', udpUpload: true,
+  } }));
+  let sent;
+  await page.route('**/api/udp/image?**', async route => {
+    const request = route.request();
+    sent = { body: request.postDataBuffer(), url: new URL(request.url()), type: request.headers()['content-type'] };
+    await route.fulfill({ json: { ok: true, spiBytes: sent.body.length, crcVerified: true } });
+  });
+  await page.reload();
+  await upload(page, 320, 320);
+  await page.getByRole('button', { name: 'Use this crop' }).click();
+  await expect(page.getByRole('radio', { name: 'UDP' })).toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'JPEG compression' })).toBeChecked();
+  await expect(page.getByLabel('JPEG quality')).toHaveValue('95');
+  await page.getByRole('button', { name: 'Submit image' }).click();
+  await expect(page.locator('.success')).toContainText('Image received by the FPGA');
+  expect(sent.type).toBe('image/jpeg');
+  expect(sent.url.searchParams.get('format')).toBe('jpeg');
+  expect(Number(sent.url.searchParams.get('bytes'))).toBe(sent.body.length);
+  expect([...sent.body.subarray(0, 2)]).toEqual([0xff, 0xd8]);
+  expect([...sent.body.subarray(-2)]).toEqual([0xff, 0xd9]);
+});
+
+test('compares one HTTP JPEG with two transfers on the same WebRTC channel', async ({ page }) => {
+  await page.route('**/api/status', route => route.fulfill({ json: {
+    fpgaReady: false, jpegUpload: true, webRtcPrototype: true,
+  } }));
+  let httpBytes;
+  await page.route('**/api/webrtc/http?**', route => {
+    httpBytes = Number(new URL(route.request().url()).searchParams.get('bytes'));
+    return route.fulfill({ json: { ok: true, bytes: httpBytes, crc32: '0123abcd' } });
+  });
+  await page.route('**/api/webrtc/address', route => route.fulfill({ body: '192.168.1.25' }));
+  await page.route('**/api/webrtc/offer', async route => {
+    expect(route.request().postData()).toContain('udp 1 192.168.1.25 1234 typ host');
+    await route.fulfill({ status: 202, body: '42' });
+  });
+  await page.route('**/api/webrtc/signal?id=42', route => route.fulfill({ body: 'Sv=0' }));
+  await page.route('**/api/webrtc/close?id=42', route => route.fulfill({ status: 204 }));
+  await page.addInitScript(() => {
+    window.comparedWebRtcSizes = [];
+    window.RTCPeerConnection = class {
+      iceGatheringState = 'complete';
+      createDataChannel() {
+        const channel = new EventTarget();
+        channel.readyState = 'connecting';
+        channel.bufferedAmount = 0;
+        let expected = 0, received = 0;
+        channel.send = data => {
+          if (!expected) {
+            expected = data.getUint32(0);
+            received = 0;
+          } else received += data.byteLength;
+          if (received === expected) {
+            window.comparedWebRtcSizes.push(received);
+            const data = JSON.stringify({ ok: true, bytes: received, crc32: '0123abcd' });
+            expected = 0;
+            queueMicrotask(() => channel.dispatchEvent(new MessageEvent('message', { data })));
+          }
+        };
+        this.channel = channel;
+        return channel;
+      }
+      createOffer() {
+        return { sdp: 'v=0\r\na=candidate:123 1 udp 1 abc.local 1234 typ host\r\n' };
+      }
+      setLocalDescription(offer) { this.localDescription = offer; }
+      setRemoteDescription(answer) {
+        this.remoteDescription = answer;
+        this.channel.readyState = 'open';
+        this.channel.dispatchEvent(new Event('open'));
+      }
+      close() {}
+    };
+  });
+  await page.reload();
+  await upload(page, 320, 320);
+  await page.getByRole('button', { name: 'Use this crop' }).click();
+  await page.getByRole('button', { name: 'Compare HTTP and WebRTC' }).click();
+  await expect(page.getByText('Repeat WebRTC upload', { exact: false })).toBeVisible();
+  expect(await page.evaluate(() => window.comparedWebRtcSizes)).toEqual([httpBytes, httpBytes]);
 });

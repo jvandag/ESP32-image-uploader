@@ -13,9 +13,9 @@ Two boards are configured in `platformio.ini`:
 
 ## JPEG uploads
 
-After confirming the crop, enable **JPEG compression** and select a quality from 1% to 100%. The default is 95%. The browser uses a locally bundled MozJPEG WebAssembly encoder to produce a 320 x 320, 8-bit baseline sequential JPEG with 4:2:0 chroma subsampling and standard quality scaling. The ESP32 requires a receiver advertising JPEG support (`USER & 0x0020`), such as the final project's updated `ddr2_test` MicroBlaze app.
+After confirming the crop, **JPEG compression** is enabled at **95%** quality. Adjust quality from 1% to 100%, or turn compression off to send raw RGB565 or RGB888. The browser uses a locally bundled MozJPEG WebAssembly encoder to produce a 320 x 320, 8-bit baseline sequential JPEG with 4:2:0 chroma subsampling and standard quality scaling. In production, the FPGA receiver must advertise JPEG support (`USER & 0x0020`), as the final project's updated `ddr2_test` MicroBlaze app does.
 
-JPEG uses `POST /api/image?format=jpeg&bytes=<count>&animal=<id>` with the compressed file in the usual multipart `image` field. The ESP32 sends mailbox `0x03IILL00`, then two big-endian 32-bit values (JPEG byte count, CRC-32), then the JPEG bytes. Only compressed bytes contribute to the JPEG CRC and receipt count. The FPGA reports a normal `IMAGE` receipt after validation and decode, or `JPEG ERROR <index>` on rejection. Both raw formats retain their existing API and SPI framing.
+HTTP JPEG uploads use `POST /api/image?format=jpeg&bytes=<count>&animal=<id>` with the compressed file in the multipart `image` field. UDP uploads carry the same JPEG bytes as a binary payload. The ESP32 sends mailbox `0x03IILL00`, then two big-endian 32-bit values (JPEG byte count, CRC-32), then the JPEG bytes. Only compressed bytes contribute to the JPEG CRC and receipt count. The FPGA reports a normal `IMAGE` receipt after validation and decode, or `JPEG ERROR <index>` on rejection. Both raw formats retain their existing API and SPI framing.
 
 The page shows browser-to-FPGA elapsed time and SPI payload time after a successful receipt. At 115200 baud, the ESP32's `[upload]` log reports HTTP file receive time, SPI payload time, SPI delivery through the FPGA reply, and total time from HTTP file receive start through the reply. SPI delivery includes readiness, verification and, for JPEG, FPGA-side decode and resize. The original `[spi]` line reports payload throughput.
 
@@ -25,10 +25,32 @@ The page shows browser-to-FPGA elapsed time and SPI payload time after a success
 2. Select bird, cat, dog, or horse as the expected class. This is a user-provided label, not browser-side animal detection. The FPGA performs classification.
 3. Adjust the square crop's size and horizontal/vertical position. The crop never selects less than 320×320 source pixels. Preview it, or return to adjust the crop.
 4. Use the two-position slider to choose 16 or 24 bits **per pixel**. The browser resizes the selected area to exactly 320×320 and converts the pixels before uploading. The preview shows the selected upload precision. Transparency is composited onto white.
-5. Submit sends one binary file in an HTTP multipart POST. RGB565 is 204,800 bytes; RGB888 is 307,200 bytes. These are raw pixels, not JPEG/PNG files or Base64. The ESP32 buffers the complete image in PSRAM (falling back to heap), validates its size, and forwards the bytes unchanged over SPI. Uploaded photos are never written to flash.
+5. Choose an upload transport and submit the image. RGB565 is 204,800 bytes and RGB888 is 307,200 bytes. The ESP32 buffers and validates the complete image before forwarding its bytes over SPI. Uploaded photos are never written to flash.
 6. Success means the FPGA returned the expected byte count and matching CRC-32. Classification replies are printed to the ESP32 serial monitor; the web success message confirms delivery, not classification.
 
-HTTP is sufficient for this request/response upload and works over the ESP32 access point or a shared Wi-Fi network. WebSockets would not inherently improve the image transfer rate; actual throughput depends on Wi-Fi and how quickly the FPGA drains its SPI FIFO.
+## Upload transports
+
+| Selection | Image path |
+| --- | --- |
+| HTTP direct POST | Browser → ESP32 multipart POST |
+| HTTP via relay | Browser → local companion → ESP32 multipart POST |
+| UDP (default) | Browser → local companion → ESP32 UDP port 42032 |
+
+Open the ESP32-hosted page for all three modes. The uploader starts with UDP selected and waits for the companion to become available. Choose HTTP direct POST to submit without the companion. To enable HTTP via relay and UDP, start the Python 3 companion on a computer connected to the ESP32's access point or its Wi-Fi network:
+
+```powershell
+python scripts/serve-uploader.py --device http://192.168.4.1
+```
+
+Once the companion registers, open or return to **http://192.168.4.1**. The page detects the companion and enables both modes. On a shared network, use the ESP32's actual IP in `--device` and open that same address in the browser. The companion listens on the computer's interface facing the ESP32 and on loopback. If your computer's firewall blocks inbound connections, allow the companion port on the network you are using. Set `--port` if 8080 is occupied.
+
+The UDP companion reads the binary upload a window at a time, paces short bursts, and retransmits only chunks missing from the ESP32's acknowledgment bitmap. The defaults are 1,200-byte datagrams including the uploader header, a 32-packet window, and a 20 Mbit/s offered rate. Change them with `--datagram 1200|1472`, `--window 16|32|64`, and `--rate` in Mbit/s. Use the larger datagrams on a verified 1,500-byte IPv4 path. The ESP32 checks the UDP image CRC-32 before forwarding it.
+
+## Feather WebRTC prototype
+
+The opt-in `adafruit_feather_esp32_v2_webrtc` environment uses Arduino-ESP32 3.3.11 and SinricProWebRTC's Espressif peer engine. Use a separate PlatformIO core directory for this environment so its Python and SDK packages stay isolated from production builds. Build the website and flash the prototype firmware and LittleFS using that environment.
+
+Open the Feather's IPv4 address directly in the browser. Confirm a crop with JPEG compression set to 95%, then choose **Compare HTTP and WebRTC**. The page sends the identical JPEG over direct HTTP, over a new reliable WebRTC data channel, and again on the same channel. It reports receipt times and connection setup time. The comparison verifies the byte count and CRC-32 on the ESP32 before SPI, so it works without an FPGA. It uses local HTTP signaling and needs no companion or external signaling service.
 
 ## Build and flash
 

@@ -7,14 +7,24 @@
   // These IDs are protocol values, not UI positions. Keep them synchronized
   // with the FPGA's class_names array even if the labels are reordered later.
   const animals = [{ name: 'Bird', id: 0 }, { name: 'Cat', id: 1 }, { name: 'Dog', id: 2 }, { name: 'Horse', id: 3 }];
+  const transports = [
+    { id: 'relay', label: 'HTTP via relay' },
+    { id: 'direct', label: 'HTTP direct POST' },
+    { id: 'udp', label: 'UDP' },
+  ];
+  let transport = $state('udp'), deviceOrigin = $state(''), companionOrigin = $state('');
+  let udpAvailable = $state(false);
+  const relayAvailable = $derived(Boolean(deviceOrigin || companionOrigin));
+  const transportReady = $derived(transport === 'direct' || (transport === 'relay' ? relayAvailable : udpAvailable));
   // Svelte 5 $state tracks changes and updates bound controls/the preview.
   // image is the decoded browser object; source is its temporary blob URL.
   let image = $state(null), source = $state(''), filename = $state('');
   // width/height/side are ORIGINAL pixels. Slider x/y are percentages, not
   // pixels; cropRectangle translates them into legal top-left coordinates.
   let width = $state(0), height = $state(0), side = $state(320);
-  let jpeg = $state(false), quality = $state(95), jpegAvailable = $state(false);
+  let jpeg = $state(true), quality = $state(95), jpegAvailable = $state(true);
   let preparing = $state(false);
+  let webRtcPrototype = $state(false), comparison = $state(null);
   let x = $state(50), y = $state(50), depth = $state(16), animal = $state(1);
   // cropped selects edit vs preview mode; prepared holds {bytes,preview}.
   // loading covers local file decode; busy covers upload plus the SPI receipt.
@@ -63,22 +73,45 @@
     // editing: users can crop offline and connect to the ESP32 before Submit.
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
+    const companionController = new AbortController();
+    let discoveryTimer;
+    async function discoverCompanion() {
+      try {
+        const signal = AbortSignal.any([companionController.signal, AbortSignal.timeout(3000)]);
+        const response = await fetch('/api/companion', { signal, cache: 'no-store' });
+        const config = response.ok ? await response.json() : {};
+        deviceOrigin = config.deviceOrigin || '';
+        companionOrigin = config.companionOrigin || '';
+        udpAvailable = Boolean(deviceOrigin || (companionOrigin && config.udpUpload));
+      } catch {
+        deviceOrigin = ''; companionOrigin = ''; udpAvailable = false;
+      } finally {
+        if (!companionController.signal.aborted) discoveryTimer = setTimeout(discoverCompanion, 4000);
+      }
+    }
+    discoverCompanion();
     fetch('/api/status', { signal: controller.signal }).then(async (r) => {
       if (!r.ok) throw new Error();
       const status = await r.json();
       jpegAvailable = status.jpegUpload === true;
+      if (!jpegAvailable) jpeg = false;
+      webRtcPrototype = status.webRtcPrototype === true;
       device = status.fpgaReady ? 'ESP32 connected · FPGA ready' : 'ESP32 connected · FPGA unavailable';
-    }).catch(() => { device = 'Device unavailable · editing works offline'; }).finally(() => clearTimeout(timeout));
+    }).catch(() => { device = 'Device unavailable · editing works offline'; });
     // Cleanup when the component is removed: stop the probe and release the
     // latest blob URL so its underlying file need not remain pinned in memory.
-    return () => { controller.abort(); if (source) URL.revokeObjectURL(source); };
+    return () => {
+      clearTimeout(timeout); clearTimeout(discoveryTimer);
+      controller.abort(); companionController.abort();
+      if (source) URL.revokeObjectURL(source);
+    };
   });
 
   async function loadFile(event) {
     const file = event.currentTarget.files?.[0];
     if (!file) return;
     const token = ++generation;
-    error = ''; message = ''; loading = true;
+    error = ''; message = ''; comparison = null; loading = true;
     let url = '';
     try {
       // The file input's accept attribute only filters the picker; validate
@@ -116,15 +149,20 @@
   }
 
   function submit() {
-    if (!prepared || busy) return;
+    if (!prepared || busy || !transportReady) return;
     busy = true; error = ''; message = ''; progress = 0;
-    const form = new FormData();
     const jpegBlob = prepared.blob;
     const body = jpegBlob ?? new Blob([prepared.bytes], { type: 'application/octet-stream' });
-    form.append('image', body, jpegBlob ? 'image.jpg' : 'image.rgb');
+    let requestBody = body;
+    if (transport !== 'udp') {
+      const form = new FormData();
+      form.append('image', body, jpegBlob ? 'image.jpg' : 'image.rgb');
+      requestBody = form;
+    }
     const format = jpegBlob ? `format=jpeg&bytes=${body.size}` : `depth=${depth}`;
+    const path = transport === 'direct' ? `${deviceOrigin}/api/image` : `${companionOrigin}/api/${transport}/image`;
     const request = new XMLHttpRequest();
-    request.open('POST', `/api/image?${format}&animal=${animal}`);
+    request.open('POST', `${path}?${format}&animal=${animal}`);
     request.timeout = 90000;
     // Allow time for Wi-Fi plus the FPGA readiness/transfer/receipt stages.
     request.upload.onprogress = (event) => {
@@ -144,11 +182,30 @@
         message = `Image received by the FPGA in ${elapsed.toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.${spiTime}`;
       } catch (e) { error = e.message || 'Unexpected response from the ESP32.'; }
     };
-    request.onerror = () => { busy = false; error = 'Connection lost. Reconnect to the ESP32 and try again.'; };
+    request.onerror = () => {
+      busy = false;
+      error = transport === 'direct' ? 'Connection lost. Reconnect to the ESP32 and try again.'
+        : 'Could not reach the companion. Check that it is running and reachable over Wi-Fi.';
+    };
     // Network errors/timeouts are distinct from a well-formed HTTP error JSON.
     request.ontimeout = () => { busy = false; error = 'The device timed out. Check the FPGA and its SPI wiring before retrying.'; };
     const started = performance.now();
-    request.send(form);
+    request.send(requestBody);
+  }
+
+  async function compareTransports() {
+    if (busy || !prepared?.blob || quality !== 95) return;
+    const jpegBlob = prepared.blob;
+    error = ''; message = ''; comparison = null;
+    busy = true; progress = 100;
+    try {
+      const { compareJpeg } = await import('./webrtc-prototype.js');
+      comparison = await compareJpeg(jpegBlob, animal);
+    } catch (e) {
+      error = e.message || 'The WebRTC comparison failed.';
+    } finally {
+      busy = false;
+    }
   }
 </script>
 
@@ -210,6 +267,20 @@
         </fieldset>
       {:else if cropped}
         <fieldset disabled={busy || loading}>
+          <legend>Upload transport</legend>
+          {#each transports as mode}
+            <label>
+              <input type="radio" name="transport" value={mode.id} bind:group={transport}
+                disabled={(mode.id === 'relay' && !relayAvailable) || (mode.id === 'udp' && !udpAvailable)} /> {mode.label}
+            </label>
+          {/each}
+          {#if !relayAvailable}
+            <p class="hint">Start the uploader companion to use UDP or HTTP via relay. Choose HTTP direct POST to send without it.</p>
+          {:else if !udpAvailable}
+            <p class="hint">The ESP32 UDP receiver is unavailable. Choose either HTTP option to send.</p>
+          {/if}
+        </fieldset>
+        <fieldset disabled={busy || loading}>
           <legend>Upload format</legend>
           {#if jpegAvailable}
             <label><input type="checkbox" bind:checked={jpeg} onchange={() => { error = ''; message = ''; }} /> JPEG compression</label>
@@ -222,16 +293,31 @@
             <input id="depth" type="range" min="16" max="24" step="8" bind:value={depth} />
             <div class="range-labels"><span>16-bit · 200 KiB</span><span>24-bit · 300 KiB</span></div>
           {/if}
-          <button class="secondary" onclick={() => { cropped = false; message = ''; error = ''; }}>Adjust crop</button>
-          <button class="primary" onclick={submit} disabled={!prepared || preparing}>{preparing ? 'Compressing…' : 'Submit image'}</button>
+          <button class="secondary" onclick={() => { cropped = false; message = ''; error = ''; comparison = null; }}>Adjust crop</button>
+          <button class="primary" onclick={submit} disabled={!prepared || preparing || !transportReady}>{preparing ? 'Compressing…' : 'Submit image'}</button>
+          {#if webRtcPrototype}
+            <button class="secondary" onclick={compareTransports} disabled={!prepared?.blob || quality !== 95}>
+              Compare HTTP and WebRTC
+            </button>
+            <p class="hint">Uses the same 95% JPEG for all three transfers. The receipt comes from the ESP32 before SPI.</p>
+          {/if}
         </fieldset>
       {/if}
       <div aria-live="polite" aria-atomic="true">
         <!-- Announce status updates accessibly without moving keyboard focus.
              Upload progress and downstream SPI verification are separate phases. -->
-        {#if busy}<p class="status">{progress < 100 ? `Uploading… ${progress}%` : 'Upload complete. Sending over SPI and checking receipt…'}</p><progress value={progress} max="100" aria-label="Upload progress"></progress>{/if}
+        {#if busy}<p class="status">{progress < 100 ? `Uploading… ${progress}%` : 'Waiting for the receipt…'}</p><progress value={progress} max="100" aria-label="Upload progress"></progress>{/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         {#if message}<p class="success">{message}</p>{/if}
+        {#if comparison}
+          <p class="success">
+            HTTP {comparison.httpMs.toFixed(1)} ms<br />
+            First WebRTC upload {comparison.firstMs.toFixed(1)} ms, including
+            {comparison.setupMs.toFixed(1)} ms of setup<br />
+            Repeat WebRTC upload {comparison.repeatMs.toFixed(1)} ms<br />
+            {comparison.bytes.toLocaleString()} bytes verified by CRC-32 ({comparison.crc32})
+          </p>
+        {/if}
       </div>
     </section>
 
@@ -261,5 +347,5 @@
       <div class="preview-footer"><span>PROCESSED IN YOUR BROWSER</span><span>320 × 320 PX OUTPUT</span></div>
     </section>
   </div>
-  <footer>Browser → HTTP upload → ESP32 → SPI → FPGA</footer>
+  <footer>{transport === 'udp' ? 'Browser → Companion → UDP → ESP32 → SPI → FPGA' : transport === 'relay' ? 'Browser → Companion → HTTP → ESP32 → SPI → FPGA' : 'Browser → HTTP → ESP32 → SPI → FPGA'}</footer>
 </main>
