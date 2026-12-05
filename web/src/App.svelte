@@ -237,7 +237,7 @@
   <fieldset class="input-modes" disabled={busy}>
     <legend>Input mode</legend>
     <div class="animals">
-      <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Take a picture or upload an image</label>
+      <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Picture mode</label>
       <label class:chosen={inputMode === 'video'}><input type="radio" name="input-mode" value="video" bind:group={inputMode} />Video mode</label>
     </div>
   </fieldset>

@@ -93,7 +93,7 @@ test('video sends after acceptance and counts LCD completions separately across 
   await expect(page.getByText(/LCD displayed 0/)).toBeVisible();
   releaseThird();
   await expect(page.getByText(/LCD displayed 1/)).toBeVisible();
-  await page.getByText('Take a picture or upload an image', { exact: true }).click();
+  await page.getByText('Picture mode', { exact: true }).click();
   expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('ended');
   await expect(page.locator('input[type=file]:not([capture])')).toBeVisible();
 });
