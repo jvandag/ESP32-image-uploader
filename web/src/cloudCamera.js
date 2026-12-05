@@ -33,6 +33,14 @@ export async function connectCloudCamera(token, signal) {
   try {
     const hello = await receive(socket, signal, 10000);
     if (hello?.ready !== true) throw new Error(hello?.error || 'ESP32 is unavailable.');
+    let clockOffset = 0;
+    if (hello.timingClock) {
+      const sent = performance.now();
+      const clock = await receive(socket, signal, 5000, 'CLOCK');
+      if (Number.isFinite(clock?.clockMs)) {
+        clockOffset = clock.clockMs - (performance.timeOrigin + (sent + performance.now()) / 2);
+      }
+    }
     let id = 0;
     return async (pixels, format = 16, animal = 255) => {
       if (socket.readyState !== WebSocket.OPEN) throw new Error('Relay connection closed. Start video again.');
@@ -42,9 +50,32 @@ export async function connectCloudCamera(token, signal) {
       frame[4] = format;
       frame[5] = animal;
       frame.set(pixels, 6);
-      const result = await receive(socket, signal, 25000, frame);
-      if (result?.id == null && result?.error) throw new Error(result.error);
+      const started = performance.now();
+      const result = await receive(socket, signal, 25000, frame).catch(error => {
+        error.timing = { totalMs: performance.now() - started };
+        throw error;
+      });
+      const finished = performance.now();
+      if (result?.id == null && result?.error) {
+        throw Object.assign(new Error(result.error), { timing: { totalMs: finished - started } });
+      }
       if (result?.id !== frameId) throw new Error('Unexpected relay receipt.');
+      const timing = result.timing ?? {};
+      const upload = timing.deviceArrivalMs - (performance.timeOrigin + started + clockOffset);
+      const returned = performance.timeOrigin + finished + clockOffset - timing.deviceReplyMs;
+      const totalMs = finished - started;
+      // The two one-way estimates depend on the browser and ESP32 wall clocks.
+      Object.assign(timing, {
+        totalMs,
+        uploadMs: upload >= 0 && upload <= totalMs ? upload : null,
+        returnMs: returned >= 0 && returned <= totalMs ? returned : null,
+        deviceResponseMs: timing.deviceReplyMs >= timing.deviceArrivalMs ? timing.deviceReplyMs - timing.deviceArrivalMs : null,
+      });
+      result.timing = timing;
+      if (animal !== 255 && result.ok && Number.isFinite(timing.fpgaClassificationMs)) {
+        result.display = receive(socket, signal, 5500).then(event =>
+          event?.displayId === frameId ? event.lcdMs : null).catch(() => null);
+      }
       return result;
     };
   } catch (error) {

@@ -46,6 +46,9 @@ uint32_t receiveStartedUs = 0, receivedUs = 0;
 // complete becomes true only after the final file chunk has the exact length.
 bool uploadComplete = false, uploadStarted = false;
 String uploadError;
+uint32_t localDisplayId;
+uint8_t localDisplayIndex;
+bool localDisplayPending;
 
 // Release ownership and reset request bookkeeping. free(nullptr) is allowed,
 // making this safe on success, allocation failure, and aborted uploads alike.
@@ -151,7 +154,7 @@ void finishUpload() {
     respondError(400, uploadError.length() ? uploadError : String("Send one complete image file."));
     releaseUpload(); uploadError = ""; return;
   }
-  if (!spiReady) { respondError(503, "SPI initialization failed."); releaseUpload(); return; }
+  localDisplayPending = false;
   // Both upload formats pass through unchanged; image work stays in the browser.
   const size_t spiBytes = expectedBytes;
   const bool video = uploadAnimal == SpiLink::kVideoLabel;
@@ -161,9 +164,9 @@ void finishUpload() {
   // insufficient for ok=true. The browser waits through this second stage.
   const uint32_t spiStartUs = micros();
   uint32_t payloadUs = 0;
-  const bool ok = uploadJpeg
+  const bool ok = spiReady && (uploadJpeg
       ? fpgaLink.sendJpeg(uploadPixels, spiBytes, uploadAnimal, error, payloadUs)
-      : fpgaLink.sendImage(uploadPixels, spiBytes, uploadDepth, uploadAnimal, error, payloadUs);
+      : fpgaLink.sendImage(uploadPixels, spiBytes, uploadDepth, uploadAnimal, error, payloadUs));
   const uint32_t finishedUs = micros();
   const double rxMs = (receivedUs - receiveStartedUs) / 1000.0;
   const double spiMs = (finishedUs - spiStartUs) / 1000.0;
@@ -175,6 +178,9 @@ void finishUpload() {
                 static_cast<unsigned>(spiBytes), ok ? "verified" : "failed",
                 rxMs, payloadMs, spiMs, totalMs);
   releaseUpload();
+  String timing = String(",\"httpReceiveMs\":") + String(rxMs, 3) + ",\"deviceResponseMs\":" +
+    String((finishedUs - receivedUs) / 1000.0, 3) + ",\"spiDeliveryMs\":" + String(spiMs, 3) + ",\"espTotalMs\":" + String(totalMs, 3);
+  if (ok || payloadUs) timing += String(",\"spiPayloadMs\":") + String(payloadMs, 3);
   // 400 = malformed upload, 503 = unavailable local SPI initialization, and
   // 502 = the downstream FPGA operation failed. Only verified delivery is 200.
   if (ok) {
@@ -184,11 +190,21 @@ void finishUpload() {
     else response += ",\"classification\":null";
     if (video) response += String(",\"videoDisplayed\":") + fpgaLink.displayedVideoCount();
     if (!uploadJpeg) response += String(",\"spiDepth\":") + uploadDepth;
-    response += String(",\"httpReceiveMs\":") + String(rxMs, 3) + ",\"spiPayloadMs\":" + String(payloadMs, 3)
-                + ",\"spiDeliveryMs\":" + String(spiMs, 3) + ",\"espTotalMs\":" + String(totalMs, 3) + "}";
-    server.send(200, "application/json", response);
+    if (fpgaLink.processingMs10() != UINT32_MAX) response += String(",\"fpgaProcessingMs\":") + String(fpgaLink.processingMs10() / 10.0, 1);
+    if (fpgaLink.classificationMs10() != UINT32_MAX) {
+      response += String(",\"fpgaClassificationMs\":") + String(fpgaLink.classificationMs10() / 10.0, 1);
+      if (!video && classification) {
+        localDisplayIndex = fpgaLink.imageIndex();
+        localDisplayPending = true;
+        response += String(",\"displayId\":") + ++localDisplayId;
+      }
+    }
+    server.send(200, "application/json", response + timing + "}");
+  } else {
+    if (!spiReady) error = "SPI initialization failed.";
+    error.replace("\\", "\\\\"); error.replace("\"", "\\\"");
+    server.send(spiReady ? 502 : 503, "application/json", "{\"ok\":false,\"error\":\"" + error + "\"" + timing + "}");
   }
-  else respondError(502, error);
 }
 
 // Prefer a configured infrastructure network. An empty SSID or a connection
@@ -236,6 +252,14 @@ void setup() {
     server.send(200, "application/json", String("{\"fpgaReady\":") + (ready ? "true" : "false") + ",\"width\":320,\"height\":320,\"uploadDepths\":[16,24],\"jpegUpload\":true,\"videoDisplayed\":" + displayed + "}");
   });
   server.on("/api/image", HTTP_POST, finishUpload, receiveUpload);
+  server.on("/api/lcd-timing", HTTP_GET, [] {
+    if (!localDisplayPending || server.arg("id") != String(localDisplayId) || localDisplayIndex != fpgaLink.imageIndex()) {
+      server.send(404, "application/json", "{}");
+      return;
+    }
+    if (fpgaLink.lcdMs10() == UINT32_MAX) server.send(202, "application/json", "{}");
+    else server.send(200, "application/json", String("{\"lcdMs\":") + String(fpgaLink.lcdMs10() / 10.0, 1) + "}");
+  });
   // WebServer's final-handler/upload-callback overload connects the two stages:
   // receiveUpload stores each file chunk; finishUpload forwards a complete file.
   server.on("/", HTTP_GET, [] {

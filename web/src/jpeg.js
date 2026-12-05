@@ -18,6 +18,7 @@ export async function prepareJpeg(image, crop, quality) {
   await encoder;
   const { context } = cropCanvas(image, crop);
   const data = context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
+  const started = performance.now();
   const bytes = await encode(data, {
     quality,
     baseline: true,
@@ -29,5 +30,5 @@ export async function prepareJpeg(image, crop, quality) {
     // Generate consistent Huffman tables for the encoded coefficients.
     optimize_coding: true,
   });
-  return new Blob([bytes], { type: 'image/jpeg' });
+  return { blob: new Blob([bytes], { type: 'image/jpeg' }), compressionMs: performance.now() - started };
 }

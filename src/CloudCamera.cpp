@@ -12,6 +12,7 @@
 #include <esp_websocket_client.h>
 #include <freertos/semphr.h>
 #include <time.h>
+#include <sys/time.h>
 
 namespace {
 constexpr size_t IdBytes = 4;
@@ -27,7 +28,21 @@ uint32_t activeLease;
 uint8_t leasePacket[5], leaseReply[5];
 size_t leaseBytes;
 bool pending, processing, disconnected;
+uint64_t receivedAt;
+uint32_t displayLease;
+uint8_t displayReceipt[8];
+uint32_t displayDeadline;
 String authorization;
+
+uint64_t wallTimeMs() {
+  timeval now{};
+  gettimeofday(&now, nullptr);
+  return uint64_t(now.tv_sec) * 1000 + now.tv_usec / 1000;
+}
+
+void writeBigEndian(uint8_t* output, uint64_t value, size_t size) {
+  while (size) { output[--size] = value & 255; value >>= 8; }
+}
 
 void clearSession() {
   received = 0;
@@ -35,6 +50,7 @@ void clearSession() {
   activeLease = 0;
   leaseBytes = 0;
   leaseReply[0] = 0;
+  displayLease = 0;
 }
 
 void disconnectClient() {
@@ -91,6 +107,7 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
       memcpy(frame + offset, part.data_ptr, part.data_len);
       received += part.data_len;
       pending = received == static_cast<size_t>(part.payload_len);
+      if (pending) receivedAt = wallTimeMs();
     }
   }
   xSemaphoreGive(mutex);
@@ -166,7 +183,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     return;
   }
 
-  uint8_t receipt[7]{};
+  uint8_t receipt[35]{};
   xSemaphoreTake(mutex, portMAX_DELAY);
   if (disconnected) {
     xSemaphoreGive(mutex);
@@ -184,11 +201,27 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     }
     return;
   }
-  if (!pending) { xSemaphoreGive(mutex); return; }
+  if (!pending) {
+    const bool watchDisplay = displayLease && displayLease == activeLease && static_cast<int32_t>(millis() - displayDeadline) < 0;
+    if (!watchDisplay) displayLease = 0;
+    xSemaphoreGive(mutex);
+    if (watchDisplay && link.lcdMs10() != UINT32_MAX) {
+      writeBigEndian(displayReceipt + 4, link.lcdMs10(), 4);
+      xSemaphoreTake(mutex, portMAX_DELAY);
+      const bool current = displayLease && displayLease == activeLease && !disconnected;
+      displayLease = 0;
+      xSemaphoreGive(mutex);
+      if (current && !sendReceipt(displayReceipt, sizeof(displayReceipt))) disconnectClient();
+    }
+    return;
+  }
   pending = false;
   processing = true;
   memcpy(receipt, frame, IdBytes);
   const size_t size = received - HeaderBytes;
+  const uint64_t arrivalMs = receivedAt;
+  const uint32_t lease = activeLease;
+  displayLease = 0;
   const uint8_t format = frame[4], animal = frame[5];
   const uint8_t* pixels = frame + HeaderBytes;
   xSemaphoreGive(mutex);
@@ -208,11 +241,21 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   receipt[4] = ok ? (displayed >= 0 ? 3 : 1) : 0;
   receipt[5] = ok ? classId(link.classification()) : 0xff;
   receipt[6] = displayed >= 0 ? displayed : 0;
+  writeBigEndian(receipt + 7, payloadUs, 4);
+  writeBigEndian(receipt + 11, ok ? link.processingMs10() : UINT32_MAX, 4);
+  writeBigEndian(receipt + 15, ok ? link.classificationMs10() : UINT32_MAX, 4);
+  writeBigEndian(receipt + 19, arrivalMs, 8);
 
   xSemaphoreTake(mutex, portMAX_DELAY);
   const bool current = !disconnected;
+  if (current && activeLease == lease && ok && animal < 4 && link.classification()) {
+    displayLease = lease;
+    displayDeadline = millis() + 5000;
+    memcpy(displayReceipt, receipt, IdBytes);
+  }
   processing = false;
   xSemaphoreGive(mutex);
+  writeBigEndian(receipt + 27, wallTimeMs(), 8);
   if (current && !sendReceipt(receipt, sizeof(receipt))) {
     // Close the failed session so the relay can release the in-flight frame.
     disconnectClient();

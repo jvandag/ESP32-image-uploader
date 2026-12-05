@@ -18,6 +18,9 @@ constexpr char HOSTNAME[] = "animal-uploader";
 constexpr char AP_SSID[] = "ESP32-Animal-Uploader";
 constexpr char AP_PASSWORD[] = "animal320";
 
+
+#define ESP32_CLOUD_CAMERA_ENABLED 1
+
 // Cloudflare Worker connection. Use the DEVICE_TOKEN secret and the PEM root
 // CA that validates the certificate served at CLOUD_URL.
 constexpr char CLOUD_URL[] = "wss://camera.example.com/api/device";

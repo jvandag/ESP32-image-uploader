@@ -45,6 +45,10 @@ class SpiLink {
   // LCD completion counter from the last status header, or -1 on older FPGA apps.
   int displayedVideoCount() const;
   const char* classification() const { return classification_; }
+  uint32_t processingMs10() const { return processingMs10_; }
+  uint32_t classificationMs10() const { return classificationMs10_; }
+  uint32_t lcdMs10() const { return lcdMs10_; }
+  uint8_t imageIndex() const { return activeIndex_; }
   // pixels must point to a full 320x320 raw frame for the supplied depth (16/24).
   // The caller owns it and must keep it alive until this blocking call returns.
   // animal is the expected class ID, not a classification inferred here.
@@ -100,6 +104,7 @@ class SpiLink {
   bool receipt_ = false, receiptValid_ = false, frameRejected_ = false;
   bool classificationReceived_ = false;
   const char* classification_ = nullptr;
+  uint32_t processingMs10_ = UINT32_MAX, classificationMs10_ = UINT32_MAX, lcdMs10_ = UINT32_MAX;
   String line_;
   // line_ persists between polls and is capped while parsing to bound RAM use.
 };

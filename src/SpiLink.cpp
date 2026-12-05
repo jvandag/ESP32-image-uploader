@@ -184,6 +184,12 @@ bool SpiLink::readReplies() {
           receiptValid_ = count == expectedBytes_ && crc == expectedCrc_;
         }
         char label[16];
+        unsigned int first = 0, second = 0;
+        if (sscanf(line_.c_str(), "TIMING %u %u %u", &index, &first, &second) == 3 && index == activeIndex_) {
+          processingMs10_ = first;
+          classificationMs10_ = second;
+        }
+        if (sscanf(line_.c_str(), "LCD %u %u %u", &index, &first, &second) == 3 && index == activeIndex_) lcdMs10_ = first;
         if (sscanf(line_.c_str(), "CLASS %u %15s", &index, label) == 2 && index == activeIndex_) {
           for (const char* name : {"bird", "cat", "dog", "horse"}) {
             if (strcmp(label, name) == 0) {
@@ -344,6 +350,7 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
   receipt_ = receiptValid_ = frameRejected_ = false;
   classificationReceived_ = false;
   classification_ = nullptr;
+  processingMs10_ = classificationMs10_ = lcdMs10_ = UINT32_MAX;
   // Low byte 0 retains the original RGB565 protocol; 24 selects RGB888.
   // 0x02IILLDD = command, image index, expected class, depth selector. Decimal
   // 24 occupies DD as 0x18; the legacy selector is zero rather than decimal 16.

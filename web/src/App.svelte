@@ -3,6 +3,7 @@
   // the pixel math, while the ESP32 owns SPI delivery and receipt verification.
   import { onMount } from 'svelte';
   import LiveVideo from './LiveVideo.svelte';
+  import TransferTiming from './TransferTiming.svelte';
   import { connectCloudCamera } from './cloudCamera.js';
   import { MAX_FILE_BYTES, cropRectangle, prepareImage, validateDimensions } from './image.js';
 
@@ -26,6 +27,7 @@
   let cropped = $state(false), prepared = $state(null), busy = $state(false), loading = $state(false);
   let error = $state(''), message = $state(''), progress = $state(0), device = $state('Checking device…');
   let lastPhotoClass = $state('');
+  let timing = $state(null);
   // Incrementing this token prevents an older asynchronous decode from winning
   // if another selection is started before it finishes.
   let generation = 0;
@@ -49,10 +51,11 @@
     let active = true, previewUrl;
     import('./jpeg.js').then(({ prepareJpeg }) => {
       if (active) return prepareJpeg(sourceImage, sourceCrop, selectedQuality);
-    }).then(blob => {
-      if (!active) return;
+    }).then(result => {
+      if (!active || !result) return;
+      const { blob, compressionMs } = result;
       previewUrl = URL.createObjectURL(blob);
-      prepared = { blob, preview: previewUrl };
+      prepared = { blob, compressionMs, preview: previewUrl };
     }).catch(e => {
       if (active) error = e.message || 'JPEG compression failed.';
     }).finally(() => {
@@ -135,6 +138,8 @@
   function submit() {
     if (!prepared || busy) return;
     busy = true; error = ''; message = ''; progress = 0;
+    const compressionMs = prepared.compressionMs;
+    timing = Number.isFinite(compressionMs) ? { compressionMs } : null;
     const form = new FormData();
     const jpegBlob = prepared.blob;
     const body = jpegBlob ?? new Blob([prepared.bytes], { type: 'application/octet-stream' });
@@ -146,19 +151,24 @@
         return;
       }
       const controller = new AbortController();
-      const started = performance.now();
       connectCloudCamera(token, controller.signal).then(async send => {
         const result = await send(new Uint8Array(await body.arrayBuffer()), jpegBlob ? 0 : depth, animal);
+        timing = { ...result.timing, compressionMs, displayPending: !!result.display };
         if (!result.ok) throw new Error(result.error || 'The device could not forward the image.');
         lastPhotoClass = result.classification ?? 'Unavailable';
-        message = `FPGA responded in ${(performance.now() - started).toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.`;
-      }).catch(e => { error = e.message || 'Unexpected response from the ESP32.'; })
+        message = `All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.`;
+        if (result.display) timing = { ...timing, lcdMs: await result.display, displayPending: false };
+      }).catch(e => {
+        if (e.timing) timing = { ...timing, ...e.timing, compressionMs };
+        error = e.message || 'Unexpected response from the ESP32.';
+      })
         .finally(() => { controller.abort(); busy = false; });
       return;
     }
     form.append('image', body, jpegBlob ? 'image.jpg' : 'image.rgb');
     const format = jpegBlob ? `format=jpeg&bytes=${body.size}` : `depth=${depth}`;
     const request = new XMLHttpRequest();
+    let uploadFinished;
     request.open('POST', `/api/image?${format}&animal=${animal}`);
     request.timeout = 90000;
     // Allow time for Wi-Fi plus the FPGA readiness/transfer/receipt stages.
@@ -167,22 +177,43 @@
       // The busy state persists until the final response/error/timeout arrives.
       if (event.lengthComputable) progress = Math.round(event.loaded / event.total * 100);
     };
-    request.onload = () => {
+    request.upload.onload = () => { uploadFinished = performance.now(); };
+    request.onload = async () => {
       busy = false;
       try {
         const result = JSON.parse(request.responseText);
+        const finished = performance.now();
+        const elapsed = finished - started;
+        const uploadMs = uploadFinished == null ? null : uploadFinished - started;
+        const returnMs = uploadMs == null ? null : elapsed - uploadMs - result.deviceResponseMs;
+        timing = { ...result, compressionMs, uploadMs, returnMs: returnMs >= 0 ? returnMs : null, totalMs: elapsed };
         // An HTTP response can still represent failure. Only the explicit
         // successful device result reports that the FPGA's count/CRC matched.
         if (request.status !== 200 || !result.ok) throw new Error(result.error || 'The device could not forward the image.');
         lastPhotoClass = result.classification ?? 'Unavailable';
-        const elapsed = performance.now() - started;
         const spiTime = Number.isFinite(result.spiPayloadMs) ? ` SPI payload: ${result.spiPayloadMs.toFixed(1)} ms.` : '';
         message = `FPGA responded in ${elapsed.toFixed(1)} ms. All ${result.spiBytes.toLocaleString()} SPI bytes verified by CRC-32.${spiTime}`;
+        if (Number.isInteger(result.displayId)) {
+          const record = timing;
+          timing.displayPending = true;
+          const deadline = performance.now() + 5000;
+          try {
+            while (timing === record && performance.now() < deadline) {
+              const response = await fetch(`/api/lcd-timing?id=${result.displayId}`, { cache: 'no-store', signal: AbortSignal.timeout(1000) });
+              if (response.status !== 202) {
+                if (response.ok) record.lcdMs = (await response.json()).lcdMs;
+                break;
+              }
+              await new Promise(resolve => setTimeout(resolve, 100));
+            }
+          } catch { /* The prediction and its timings are already displayed. */ }
+          finally { record.displayPending = false; }
+        }
       } catch (e) { error = e.message || 'Unexpected response from the ESP32.'; }
     };
-    request.onerror = () => { busy = false; error = 'Connection lost. Reconnect to the ESP32 and try again.'; };
+    request.onerror = () => { busy = false; timing = { compressionMs, totalMs: performance.now() - started }; error = 'Connection lost. Reconnect to the ESP32 and try again.'; };
     // Network errors/timeouts are distinct from a well-formed HTTP error JSON.
-    request.ontimeout = () => { busy = false; error = 'The device timed out. Check the FPGA and its SPI wiring before retrying.'; };
+    request.ontimeout = () => { busy = false; timing = { compressionMs, totalMs: performance.now() - started }; error = 'The device timed out. Check the FPGA and its SPI wiring before retrying.'; };
     const started = performance.now();
     request.send(form);
   }
@@ -286,6 +317,7 @@
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         {#if message}<p class="success">{message}</p>{/if}
         {#if lastPhotoClass}<p class="status">Last submitted photo <strong class="prediction">{lastPhotoClass}</strong></p>{/if}
+        <TransferTiming {timing} />
       </div>
     </section>
 

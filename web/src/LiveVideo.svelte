@@ -1,5 +1,6 @@
 <script>
   import { onDestroy } from 'svelte';
+  import TransferTiming from './TransferTiming.svelte';
   import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from './cameraSession.js';
   import { encodePixels, OUTPUT_SIZE } from './image.js';
   import { connectCloudCamera } from './cloudCamera.js';
@@ -23,6 +24,7 @@
   let hasDisplayCounter = $state(false);
   let error = $state('');
   let lastFrameClass = $state('');
+  let timing = $state(null);
 
   function disconnect(errorMessage) {
     connection?.abort();
@@ -57,6 +59,7 @@
     error = '';
     frames = acceptedFps = displayed = displayedFps = 0;
     lastFrameClass = '';
+    timing = null;
     hasDisplayCounter = false;
 
     try {
@@ -146,6 +149,7 @@
             0, 0, OUTPUT_SIZE, OUTPUT_SIZE);
           const bytes = encodePixels(context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE).data, 16);
           let result;
+          const frameStarted = performance.now();
           if (sendCloud) {
             result = await sendCloud(bytes);
           } else {
@@ -158,11 +162,13 @@
             if (!response.ok) throw new Error(result?.error || 'The ESP32 could not deliver the video frame.');
           }
           if (!result?.ok) {
+            if (result) timing = result.timing ?? { ...result, totalMs: performance.now() - frameStarted };
             throw new Error(result?.error || 'The ESP32 could not deliver the video frame.');
           }
           if (signal.aborted) return;
           frames += 1;
           lastFrameClass = result.classification ?? 'Unavailable';
+          timing = result.timing ?? { ...result, totalMs: performance.now() - frameStarted };
           const elapsed = performance.now() - started;
           acceptedFps = frames * 1000 / elapsed;
           const count = result.videoDisplayed;
@@ -210,6 +216,7 @@
     {#if starting}<p class="status" role="status">{previewing ? 'Connecting to the ESP32…' : 'Waiting for the camera…'}</p>{/if}
     {#if running && !frames}<p class="status" role="status">Sending the first frame…</p>{/if}
     {#if lastFrameClass}<p class="status">Latest frame <strong class="prediction">{lastFrameClass}</strong></p>{/if}
+    <TransferTiming {timing} />
     {#if frames}
       <p class="status">
         FPGA accepted {frames} · {acceptedFps.toFixed(1)} FPS average<br />

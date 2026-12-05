@@ -143,6 +143,10 @@ export class CameraRelay extends DurableObject {
         this.stopPhone(socket, this.expiryMessage(sender));
         return;
       }
+      if (message === 'CLOCK') {
+        socket.send(JSON.stringify({ clockMs: Date.now() }));
+        return;
+      }
       if (!validImage(message)) {
         socket.close(1003, 'Invalid image payload');
         return;
@@ -158,7 +162,7 @@ export class CameraRelay extends DurableObject {
         return;
       }
       // Store ownership on the device socket so an old receipt cannot reach a new browser.
-      device.serializeAttachment({ ...state, pending: { id, owner: sender.connection, since: Date.now(), size: message.byteLength - 6 } });
+      device.serializeAttachment({ ...state, display: null, pending: { id, owner: sender.connection, since: Date.now(), size: message.byteLength - 6 } });
       device.send(message);
       return;
     }
@@ -175,10 +179,19 @@ export class CameraRelay extends DurableObject {
       const expiresAt = Date.now() + CAMERA_SESSION_MS;
       phone.serializeAttachment({ ...session, granted: true, expiresAt });
       await this.ctx.storage.setAlarm(expiresAt);
-      phone.send(JSON.stringify({ ready: true }));
+      phone.send(JSON.stringify({ ready: true, timingClock: true }));
       return;
     }
-    if (!(message instanceof ArrayBuffer) || message.byteLength !== 7) {
+    if (message instanceof ArrayBuffer && message.byteLength === 8) {
+      const view = new DataView(message);
+      const phone = this.socket('phone');
+      if (sender.display?.id === view.getUint32(0) && phone?.deserializeAttachment().connection === sender.display.owner) {
+        phone.send(JSON.stringify({ displayId: sender.display.id, lcdMs: view.getUint32(4) / 10 }));
+      }
+      socket.serializeAttachment({ ...sender, display: null });
+      return;
+    }
+    if (!(message instanceof ArrayBuffer) || ![7, 35].includes(message.byteLength)) {
       socket.close(1003, 'Invalid ESP32 receipt');
       return;
     }
@@ -187,13 +200,24 @@ export class CameraRelay extends DurableObject {
       socket.close(1008, 'Unexpected ESP32 receipt');
       return;
     }
-    socket.serializeAttachment({ ...sender, pending: null });
+    socket.serializeAttachment({ ...sender, pending: null, display: sender.pending });
     const phone = this.socket('phone');
     if (phone?.deserializeAttachment().connection !== sender.pending.owner) return;
     const [, , , , status, classification, displayed] = new Uint8Array(message);
     const result = status & 1
       ? { id, ok: true, spiBytes: sender.pending.size, classification: CLASSES[classification] ?? null, videoDisplayed: status & 2 ? displayed : null }
       : { id, ok: false, error: 'ESP32 could not deliver the frame. Check the FPGA and serial log.' };
+    if (message.byteLength === 35) {
+      const view = new DataView(message);
+      const processing = view.getUint32(11), classification = view.getUint32(15);
+      result.timing = {
+        spiPayloadMs: view.getUint32(7) ? view.getUint32(7) / 1000 : null,
+        fpgaProcessingMs: processing === 0xffffffff ? null : processing / 10,
+        fpgaClassificationMs: classification === 0xffffffff ? null : classification / 10,
+        deviceArrivalMs: Number(view.getBigUint64(19)),
+        deviceReplyMs: Number(view.getBigUint64(27)),
+      };
+    }
     phone.send(JSON.stringify(result));
   }
 
