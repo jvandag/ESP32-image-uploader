@@ -1,9 +1,20 @@
 import { DurableObject } from 'cloudflare:workers';
+import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from '../web/src/cameraSession.js';
 
 const FRAME_BYTES = 4 + 320 * 320 * 2;
 const PROTOCOL = 'esp32-camera-v1';
 const CLASSES = ['bird', 'cat', 'dog', 'horse'];
 const TOKEN = /^[a-f0-9]{64}$/;
+const LEASE_TIMEOUT_MS = 8000;
+const ACQUIRE = 1, RELEASE = 2, GRANTED = 3, DENIED = 4;
+const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends.';
+
+function leasePacket(action, id) {
+  const packet = new DataView(new ArrayBuffer(5));
+  packet.setUint8(0, action);
+  packet.setUint32(1, id);
+  return packet.buffer;
+}
 
 function matches(value, secret) {
   if (!TOKEN.test(value ?? '') || !TOKEN.test(secret ?? '')) return false;
@@ -14,6 +25,10 @@ function matches(value, secret) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const publicCamera = env.PUBLIC_CAMERA === 'true';
+    if (request.method === 'GET' && url.pathname === '/api/camera-config') {
+      return Response.json({ requiresAccessKey: !publicCamera }, { headers: { 'Cache-Control': 'no-store' } });
+    }
     const role = url.pathname === '/api/camera' ? 'phone' :
       url.pathname === '/api/device' ? 'device' : null;
     if (!role) return new Response('Not found', { status: 404 });
@@ -24,12 +39,18 @@ export default {
       const protocols = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim());
       const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
       const origin = `${local && url.protocol === 'http:' ? 'http:' : 'https:'}//${url.host}`;
-      if (request.headers.get('Origin') !== origin || protocols.length !== 2 ||
-          protocols[0] !== PROTOCOL || !matches(protocols[1], env.CAMERA_TOKEN)) {
+      const allowed = publicCamera ? protocols.length === 1 :
+        protocols.length === 2 && matches(protocols[1], env.CAMERA_TOKEN);
+      if (request.headers.get('Origin') !== origin || protocols[0] !== PROTOCOL || !allowed) {
         return new Response('Forbidden', { status: 403 });
       }
-    } else if (!matches(request.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1], env.DEVICE_TOKEN)) {
-      return new Response('Forbidden', { status: 403 });
+    } else {
+      if (!matches(request.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1], env.DEVICE_TOKEN)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      if (request.headers.get('X-Camera-Protocol') !== '2') {
+        return new Response('ESP32 firmware update required', { status: 426 });
+      }
     }
     // Forward only the trusted role to the internal object. Each deployment pairs one device.
     return env.CAMERA.getByName('camera').fetch(`https://relay.internal/${role}`, {
@@ -40,34 +61,78 @@ export default {
 
 export class CameraRelay extends DurableObject {
   socket(role) {
-    return this.ctx.getWebSockets(role).find(socket => socket.readyState === WebSocket.OPEN);
+    return this.ctx.getWebSockets(role).find(socket => socket.readyState === WebSocket.OPEN &&
+      (role === 'device' || socket.deserializeAttachment()?.leaseId));
   }
 
-  fetch(request) {
+  release(phone) {
+    const owner = phone.deserializeAttachment();
+    if (!owner?.leaseId) return;
+    // Mark the slot free even if the client takes time to acknowledge the close.
+    phone.serializeAttachment({ role: owner.role, connection: owner.connection });
+    const device = this.socket('device');
+    const state = device?.deserializeAttachment();
+    if (state?.leaseId !== owner.leaseId) return;
+    device.serializeAttachment({ ...state, leaseId: null });
+    device.send(leasePacket(RELEASE, owner.leaseId));
+  }
+
+  stopPhone(phone, error, closeCode = 1008) {
+    this.release(phone);
+    phone.send(JSON.stringify({ error }));
+    phone.close(closeCode, error);
+  }
+
+  expiryMessage(session) {
+    return session.granted ? CAMERA_TIMEOUT_MESSAGE : 'The ESP32 did not grant permission. Try again.';
+  }
+
+  async fetch(request) {
     const role = new URL(request.url).pathname.slice(1);
     const [client, server] = Object.values(new WebSocketPair());
     const headers = role === 'phone' ? { 'Sec-WebSocket-Protocol': PROTOCOL } : {};
     this.ctx.acceptWebSocket(server, [role]);
-    server.serializeAttachment({ role, connection: crypto.randomUUID() });
+    const state = { role, connection: crypto.randomUUID() };
+    server.serializeAttachment(state);
 
     const others = this.ctx.getWebSockets(role).filter(socket => socket !== server && socket.readyState === WebSocket.OPEN);
     if (role === 'device') {
       for (const old of others) old.close(1012, 'ESP32 reconnected');
-      if (others.length) this.socket('phone')?.close(1012, 'ESP32 reconnected. Start video again.');
-    } else if (others.length || !this.socket('device')) {
-      const error = others.length ? 'Another browser is streaming.' : 'ESP32 is offline.';
-      server.send(JSON.stringify({ error }));
-      server.close(1008, error);
+      const phone = this.socket('phone');
+      if (phone) this.stopPhone(phone, 'ESP32 reconnected. Start video again.', 1012);
     } else {
-      server.send(JSON.stringify({ ready: true }));
+      for (const phone of others) {
+        const session = phone.deserializeAttachment();
+        if (session.leaseId && Date.now() >= session.expiresAt) {
+          this.stopPhone(phone, this.expiryMessage(session));
+        }
+      }
+      const device = this.socket('device');
+      const attached = device?.deserializeAttachment();
+      if (others.some(phone => phone.deserializeAttachment().leaseId) || attached?.leaseId || attached?.pending) {
+        this.stopPhone(server, BUSY_MESSAGE);
+      } else if (!device) {
+        this.stopPhone(server, 'ESP32 is offline.');
+      } else {
+        const leaseId = crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+        const expiresAt = Date.now() + LEASE_TIMEOUT_MS;
+        server.serializeAttachment({ ...state, leaseId, expiresAt, granted: false });
+        device.serializeAttachment({ ...attached, leaseId });
+        device.send(leasePacket(ACQUIRE, leaseId));
+        await this.ctx.storage.setAlarm(expiresAt);
+      }
     }
     return new Response(null, { status: 101, headers, webSocket: client });
   }
 
-  webSocketMessage(socket, message) {
+  async webSocketMessage(socket, message) {
     const sender = socket.deserializeAttachment();
     if (socket.readyState !== WebSocket.OPEN || socket !== this.socket(sender.role)) return;
     if (sender.role === 'phone') {
+      if (!sender.granted || Date.now() >= sender.expiresAt) {
+        this.stopPhone(socket, this.expiryMessage(sender));
+        return;
+      }
       if (!(message instanceof ArrayBuffer) || message.byteLength !== FRAME_BYTES) {
         socket.close(1003, 'Expected one RGB565 frame');
         return;
@@ -75,6 +140,7 @@ export class CameraRelay extends DurableObject {
       const device = this.socket('device');
       if (!device) { socket.close(1013, 'ESP32 is offline'); return; }
       const state = device.deserializeAttachment();
+      if (state.leaseId !== sender.leaseId) { this.stopPhone(socket, BUSY_MESSAGE); return; }
       const id = new DataView(message).getUint32(0);
       if (state.pending) {
         if (Date.now() - state.pending.since > 25000) device.close(1011, 'FPGA receipt timed out');
@@ -87,6 +153,21 @@ export class CameraRelay extends DurableObject {
       return;
     }
 
+    if (message instanceof ArrayBuffer && message.byteLength === 5) {
+      const packet = new DataView(message);
+      const action = packet.getUint8(0), leaseId = packet.getUint32(1);
+      const phone = this.socket('phone');
+      const session = phone?.deserializeAttachment();
+      if (sender.leaseId !== leaseId || session?.leaseId !== leaseId || session.granted) return;
+      if (Date.now() >= session.expiresAt) { this.stopPhone(phone, this.expiryMessage(session)); return; }
+      if (action === DENIED) { this.stopPhone(phone, BUSY_MESSAGE); return; }
+      if (action !== GRANTED) { socket.close(1003, 'Invalid ESP32 permission reply'); return; }
+      const expiresAt = Date.now() + CAMERA_SESSION_MS;
+      phone.serializeAttachment({ ...session, granted: true, expiresAt });
+      await this.ctx.storage.setAlarm(expiresAt);
+      phone.send(JSON.stringify({ ready: true }));
+      return;
+    }
     if (!(message instanceof ArrayBuffer) || message.byteLength !== 7) {
       socket.close(1003, 'Invalid ESP32 receipt');
       return;
@@ -96,7 +177,7 @@ export class CameraRelay extends DurableObject {
       socket.close(1008, 'Unexpected ESP32 receipt');
       return;
     }
-    socket.serializeAttachment({ role: sender.role, connection: sender.connection });
+    socket.serializeAttachment({ ...sender, pending: null });
     const phone = this.socket('phone');
     if (phone?.deserializeAttachment().connection !== sender.pending.owner) return;
     const [, , , , status, classification, displayed] = new Uint8Array(message);
@@ -106,11 +187,28 @@ export class CameraRelay extends DurableObject {
     phone.send(JSON.stringify(result));
   }
 
+  async alarm() {
+    const phone = this.socket('phone');
+    if (!phone) return;
+    const session = phone.deserializeAttachment();
+    if (!session.leaseId) return;
+    if (Date.now() >= session.expiresAt) {
+      this.stopPhone(phone, this.expiryMessage(session));
+    } else {
+      // An alarm from an earlier session can run after a new browser connects.
+      await this.ctx.storage.setAlarm(session.expiresAt);
+    }
+  }
+
   webSocketClose(socket) {
     const role = socket.deserializeAttachment()?.role;
+    if (role === 'phone') this.release(socket);
     // Explicitly finish the closing handshake on compatibility dates before automatic close replies.
     if (socket.readyState === WebSocket.CLOSING) socket.close();
-    if (role === 'device' && !this.socket('device')) this.socket('phone')?.close(1013, 'ESP32 disconnected');
+    if (role === 'device' && !this.socket('device')) {
+      const phone = this.socket('phone');
+      if (phone) this.stopPhone(phone, 'ESP32 disconnected', 1013);
+    }
   }
 
   webSocketError(socket) {

@@ -1,15 +1,18 @@
 <script>
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from './cameraSession.js';
   import { encodePixels, OUTPUT_SIZE } from './image.js';
   import { connectCloudCamera } from './cloudCamera.js';
 
   let { hosted = false } = $props();
   let accessKey = $state('');
+  let requiresAccessKey = $state(null);
 
   let video;
   let camera;
   let session;
   let cancelPendingFrame;
+  let sessionTimer;
   let starting = $state(false);
   let running = $state(false);
   let frames = $state(0);
@@ -20,7 +23,24 @@
   let error = $state('');
   let lastFrameClass = $state('');
 
+  onMount(() => {
+    if (!hosted) return;
+    const controller = new AbortController();
+    fetch('/api/camera-config', {
+      cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    }).then(async response => {
+      if (!response.ok) throw new Error();
+      const config = await response.json();
+      if (typeof config?.requiresAccessKey !== 'boolean') throw new Error();
+      requiresAccessKey = config.requiresAccessKey;
+    }).catch(() => {
+      if (!controller.signal.aborted) error = 'Camera settings are unavailable. Reload the page to try again.';
+    });
+    return () => controller.abort();
+  });
+
   function stop() {
+    clearTimeout(sessionTimer);
     session?.abort();
     session = undefined;
     cancelPendingFrame?.();
@@ -32,12 +52,13 @@
   }
 
   async function start() {
+    if (hosted && requiresAccessKey === null) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       error = 'Open the camera page over HTTPS or on localhost to use the camera.';
       return;
     }
-    const token = accessKey.trim();
-    if (hosted && !/^[a-f0-9]{64}$/.test(token)) {
+    const token = requiresAccessKey ? accessKey.trim() : '';
+    if (requiresAccessKey && !/^[a-f0-9]{64}$/.test(token)) {
       error = 'Enter the camera access key.';
       return;
     }
@@ -59,6 +80,13 @@
         return;
       }
       camera = stream;
+      const expiresAt = Date.now() + CAMERA_SESSION_MS;
+      function expireSession() {
+        if (signal.aborted) return;
+        error = CAMERA_TIMEOUT_MESSAGE;
+        stop();
+      }
+      sessionTimer = setTimeout(expireSession, CAMERA_SESSION_MS);
       stream.getVideoTracks()[0].addEventListener('ended', () => {
         if (signal.aborted) return;
         error = 'The camera disconnected.';
@@ -85,6 +113,7 @@
 
       async function sendFrame() {
         if (signal.aborted) return;
+        if (Date.now() >= expiresAt) { expireSession(); return; }
         if (video.readyState < 2 || video.currentTime === lastFrameTime) {
           if (video.requestVideoFrameCallback) {
             const preview = video;
@@ -160,13 +189,13 @@
   <section class="panel" aria-label="Video controls">
     <h2>Live video</h2>
     <p class="hint">Center your subject in the camera preview. The FPGA will show the video and predicted class on the LCD.</p>
-    {#if hosted && !starting && !running}
+    {#if requiresAccessKey && !starting && !running}
       <label>Camera access key <input type="password" autocomplete="off" bind:value={accessKey} /></label>
     {/if}
     {#if starting || running}
       <button type="button" class="secondary" onclick={stop}>{starting ? 'Cancel camera' : 'Stop video'}</button>
     {:else}
-      <button type="button" class="primary" onclick={start}>Start video</button>
+      <button type="button" class="primary" disabled={hosted && requiresAccessKey === null} onclick={start}>Start video</button>
     {/if}
     {#if starting}<p class="status" role="status">Waiting for the camera…</p>{/if}
     {#if running && !frames}<p class="status" role="status">Sending the first frame…</p>{/if}

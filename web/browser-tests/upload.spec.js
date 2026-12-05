@@ -98,6 +98,24 @@ test('video sends after acceptance and counts LCD completions separately across 
   await expect(page.locator('input[type=file]')).toBeVisible();
 });
 
+test('video releases the camera after 15 minutes', async ({ page }) => {
+  await page.clock.install();
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    window.testCamera = canvas.captureStream();
+    canvas.getContext('2d').fillRect(0, 0, 1, 1);
+    navigator.mediaDevices.getUserMedia = async () => window.testCamera;
+  });
+  await page.route('**/api/image?**', route => route.fulfill({ json: { ok: true } }));
+  await page.getByText('Video mode', { exact: true }).click();
+  await page.getByRole('button', { name: 'Start video' }).click();
+  await expect(page.getByRole('button', { name: 'Stop video' })).toBeVisible();
+  await page.clock.fastForward(15 * 60 * 1000);
+  await expect(page.getByRole('alert')).toContainText('Video stopped after 15 minutes');
+  await expect(page.getByRole('button', { name: 'Start video' })).toBeEnabled();
+  expect(await page.evaluate(() => window.testCamera.getVideoTracks()[0].readyState)).toBe('ended');
+});
+
 for (const depth of [16, 24]) {
   // Reuse the complete UI flow for both formats on desktop and mobile (the two
   // projects in playwright.config.js). The assertions inspect outgoing bytes,

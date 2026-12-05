@@ -14,7 +14,7 @@ function receive(socket, signal, timeout, send) {
       catch { reject(new Error('Invalid relay response.')); }
     }, listeners);
     socket.addEventListener('close', event => {
-      fail(new Error(event.reason || 'Relay connection closed. Check the camera access key and ESP32.'));
+      fail(new Error(event.reason || 'Relay connection closed. Check the connection and try again.'));
     }, listeners);
     if (send) {
       try { socket.send(send); }
@@ -27,7 +27,7 @@ export async function connectCloudCamera(token, signal) {
   signal.throwIfAborted();
   const url = new URL('/api/camera', location.href);
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = new WebSocket(url, [PROTOCOL, token]);
+  const socket = new WebSocket(url, token ? [PROTOCOL, token] : PROTOCOL);
   const close = () => socket.close();
   signal.addEventListener('abort', close, { once: true });
   try {
@@ -41,6 +41,7 @@ export async function connectCloudCamera(token, signal) {
       new DataView(frame.buffer).setUint32(0, frameId);
       frame.set(pixels, 4);
       const result = await receive(socket, signal, 25000, frame);
+      if (result?.id == null && result?.error) throw new Error(result.error);
       if (result?.id !== frameId) throw new Error('Unexpected relay receipt.');
       return result;
     };

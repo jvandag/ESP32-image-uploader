@@ -17,31 +17,72 @@ namespace {
 constexpr size_t IdBytes = 4;
 constexpr size_t PixelBytes = 320 * 320 * 2;
 constexpr size_t FrameBytes = IdBytes + PixelBytes;
+constexpr uint8_t Acquire = 1, Release = 2, Granted = 3, Denied = 4;
 esp_websocket_client_handle_t client;
 SemaphoreHandle_t mutex;
 uint8_t* frame;
 size_t received;
+uint32_t activeLease;
+uint8_t leasePacket[5], leaseReply[5];
+size_t leaseBytes;
 bool pending, processing, disconnected;
 String authorization;
+
+void clearSession() {
+  received = 0;
+  pending = false;
+  activeLease = 0;
+  leaseBytes = 0;
+  leaseReply[0] = 0;
+}
+
+void disconnectClient() {
+  esp_websocket_client_destroy(client);
+  client = nullptr;
+  // The socket task has finished, so only the Arduino loop can see this state.
+  clearSession();
+}
+
+void receiveLease(const esp_websocket_event_data_t& part) {
+  const auto offset = static_cast<size_t>(part.payload_offset);
+  if (offset == 0) leaseBytes = 0;
+  if (offset != leaseBytes) return;
+  memcpy(leasePacket + offset, part.data_ptr, part.data_len);
+  leaseBytes += part.data_len;
+  if (leaseBytes != sizeof(leasePacket)) return;
+
+  uint32_t id;
+  memcpy(&id, leasePacket + 1, IdBytes); // The ID is opaque on the device.
+  if (!id) return;
+  if (leasePacket[0] == Acquire) {
+    const bool available = !activeLease && !pending && !processing;
+    if (available) activeLease = id;
+    leaseReply[0] = available ? Granted : Denied;
+    memcpy(leaseReply + 1, &id, IdBytes);
+  } else if (leasePacket[0] == Release && activeLease == id) {
+    activeLease = 0;
+  }
+}
 
 void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
   if (event == WEBSOCKET_EVENT_CONNECTED || event == WEBSOCKET_EVENT_DISCONNECTED ||
       event == WEBSOCKET_EVENT_CLOSED) {
     xSemaphoreTake(mutex, portMAX_DELAY);
     disconnected = event != WEBSOCKET_EVENT_CONNECTED;
-    received = 0;
-    pending = false;
+    clearSession();
     xSemaphoreGive(mutex);
     Serial.println(event == WEBSOCKET_EVENT_CONNECTED ? "[cloud] connected" : "[cloud] disconnected");
     return;
   }
   if (event != WEBSOCKET_EVENT_DATA) return;
   const auto& part = *static_cast<const esp_websocket_event_data_t*>(payload);
-  if (part.op_code != 2 || part.payload_len != static_cast<int>(FrameBytes) || part.payload_offset < 0 ||
+  if (part.op_code != 2 || part.payload_offset < 0 ||
       part.data_len <= 0 || part.data_len > part.payload_len - part.payload_offset) return;
 
   xSemaphoreTake(mutex, portMAX_DELAY);
-  if (!pending && !processing) {
+  if (part.payload_len == static_cast<int>(sizeof(leasePacket))) {
+    receiveLease(part);
+  } else if (part.payload_len == static_cast<int>(FrameBytes) && activeLease && !pending && !processing) {
     const auto offset = static_cast<size_t>(part.payload_offset);
     if (offset == 0) received = 0;
     if (offset == received) {
@@ -51,6 +92,11 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
     }
   }
   xSemaphoreGive(mutex);
+}
+
+bool sendReceipt(const uint8_t* receipt, size_t size) {
+  return esp_websocket_client_is_connected(client) &&
+    esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(receipt), size, pdMS_TO_TICKS(1000)) == static_cast<int>(size);
 }
 
 uint8_t classId(const char* classification) {
@@ -83,6 +129,14 @@ void startCloudCamera() {
   }
 }
 
+bool cloudCameraBusy() {
+  if (!mutex) return false;
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const bool busy = activeLease || pending;
+  xSemaphoreGive(mutex);
+  return busy;
+}
+
 void serviceCloudCamera(SpiLink& link, bool spiReady) {
   if (!frame) return;
   static uint32_t nextAttempt;
@@ -90,7 +144,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1735689600) return;
     if (nextAttempt && static_cast<int32_t>(millis() - nextAttempt) < 0) return;
     nextAttempt = millis() + 10000;
-    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\n";
+    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 2\r\n";
     esp_websocket_client_config_t config{};
     config.uri = secrets::CLOUD_URL;
     config.headers = authorization.c_str();
@@ -114,9 +168,18 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   xSemaphoreTake(mutex, portMAX_DELAY);
   if (disconnected) {
     xSemaphoreGive(mutex);
-    esp_websocket_client_destroy(client);
-    client = nullptr;
+    disconnectClient();
     nextAttempt = millis() + 2000;
+    return;
+  }
+  if (leaseReply[0]) {
+    memcpy(receipt, leaseReply, sizeof(leaseReply));
+    leaseReply[0] = 0;
+    xSemaphoreGive(mutex);
+    if (!sendReceipt(receipt, sizeof(leaseReply))) {
+      disconnectClient();
+      nextAttempt = millis() + 2000;
+    }
     return;
   }
   if (!pending) { xSemaphoreGive(mutex); return; }
@@ -139,16 +202,14 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   const bool current = !disconnected;
   processing = false;
   xSemaphoreGive(mutex);
-  if (current && esp_websocket_client_is_connected(client) &&
-      esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(receipt), sizeof(receipt), pdMS_TO_TICKS(1000)) != static_cast<int>(sizeof(receipt))) {
+  if (current && !sendReceipt(receipt, sizeof(receipt))) {
     // Close the failed session so the relay can release the in-flight frame.
-    esp_websocket_client_stop(client);
-    esp_websocket_client_destroy(client);
-    client = nullptr;
+    disconnectClient();
     nextAttempt = millis() + 2000;
   }
 }
 #else
 void startCloudCamera() {}
 void serviceCloudCamera(SpiLink&, bool) {}
+bool cloudCameraBusy() { return false; }
 #endif

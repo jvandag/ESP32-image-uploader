@@ -209,19 +209,21 @@ The browser tests use installed Microsoft Edge and exercise desktop and mobile l
 
 ## Cloudflare deployment
 
-The Cloudflare build serves the live camera page and a WebSocket relay for one ESP32 and one browser. The ESP32 joins an internet-connected Wi-Fi network and opens an outbound connection to Cloudflare. The browser sends one 320 × 320 RGB565 frame at a time and waits for its matching FPGA receipt. The ESP32-hosted LittleFS build still offers photo uploads as well as video.
+The Cloudflare build serves the live camera page and a WebSocket relay for one ESP32 and one browser at a time. The ESP32 joins an internet-connected Wi-Fi network and opens an outbound connection to Cloudflare. It grants the relay permission for one browser session. Once granted, the browser sends one 320 × 320 RGB565 frame at a time and waits for its matching FPGA receipt. The relay releases permission when the browser stops, disconnects, or reaches 15 minutes. Local uploads are paused while the ESP32 holds a hosted session.
 
 ### Deploy the `prod` branch
 
 1. In Cloudflare **Workers & Pages → Create application → Continue with GitHub**, select this uploader repository. Use `prod` as the production branch, `esp32-image-uploader` as the Worker name, and leave the root directory at the repository root. Use Node.js 22.12+ for the build.
 2. Set the build command to `npm ci --prefix web && npm run build:cloud --prefix web`. Set the deploy command to `npm run deploy:cloud --prefix web`. These use the checked-in [Wrangler configuration](wrangler.jsonc) to deploy the page and Durable Object together.
-3. Add two separate Worker **secrets**, `CAMERA_TOKEN` and `DEVICE_TOKEN`, each a 64-character lowercase hex string. Run `node -p "require('node:crypto').randomBytes(32).toString('hex')"` twice to generate them. Enter the camera token in the phone's **Camera access key** field. The device token is for firmware configuration.
+3. Add the Worker **secret** `DEVICE_TOKEN`, a 64-character lowercase hex string. Generate it on your computer with `node -p "require('node:crypto').randomBytes(32).toString('hex')"`. Use the same value in the ESP32 firmware configuration.
 4. In the Worker's **Settings → Domains & Routes**, add a **Custom Domain** such as `camera.example.com`. You can also test using the Worker's `workers.dev` hostname. The phone page and ESP32 connection use the same hostname.
+
+The checked-in [Wrangler configuration](wrangler.jsonc) sets `PUBLIC_CAMERA` to `"true"`, so visitors can start video without an access key. To require a key, set `PUBLIC_CAMERA` to `"false"`, generate a separate 64-character hex value as the Worker secret `CAMERA_TOKEN`, and deploy. Visitors then enter that value as their **Camera access key**.
 
 ### Configure the ESP32
 
 1. Configure station Wi-Fi and Cloudflare in the same Git-ignored `include/secrets.h`. Use `include/secrets.example.h` as a template. Set `CLOUD_URL` to `wss://camera.example.com/api/device`, set `CLOUD_DEVICE_TOKEN` to the Worker `DEVICE_TOKEN`, and set `CLOUD_ROOT_CA` to the PEM root CA that validates the certificate served at that hostname. Use the root from the issuing CA's repository. Check the live certificate chain because the issuer can vary by hostname. Uncomment `#define ESP32_CLOUD_CAMERA_ENABLED 1` once configured. The ESP32 synchronizes its clock using NTP before opening the TLS connection.
-2. Rebuild and upload the firmware for your board. With the current `ddr2_test` MicroBlaze app running, check for `[cloud] connected` in the ESP32's 115200-baud serial log. From a phone on cellular, open the HTTPS hostname, enter the camera access key, and select **Start video**. Check that a prediction appears and the FPGA LCD follows the camera.
+2. Rebuild and upload the firmware for your board. The Worker requires firmware with the session permission protocol. With the current `ddr2_test` MicroBlaze app running, check for `[cloud] connected` in the ESP32's 115200-baud serial log. From a phone on cellular, open the HTTPS hostname, enter the camera access key if prompted, and select **Start video**. Check that a prediction appears and the FPGA LCD follows the camera. Start from a second phone while the first is streaming and verify that it reports the ESP32 is in use.
 
 For a local Cloudflare bundle check, run `npm run build:cloud --prefix web` followed by `npm run deploy:cloud --prefix web -- --dry-run`.
 

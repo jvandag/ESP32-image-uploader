@@ -143,6 +143,10 @@ void respondError(int code, const String& error) {
 // after validation, prevents an interrupted HTTP request from starting a
 // partially filled FPGA image. This route blocks until receipt or timeout.
 void finishUpload() {
+  if (cloudCameraBusy()) {
+    respondError(409, "The ESP32 is in use by a hosted video session.");
+    releaseUpload(); uploadError = ""; return;
+  }
   if (!uploadComplete || uploadError.length()) {
     respondError(400, uploadError.length() ? uploadError : String("Send one complete image file."));
     releaseUpload(); uploadError = ""; return;
