@@ -8,6 +8,9 @@ const TOKEN = /^[a-f0-9]{64}$/;
 const LEASE_TIMEOUT_MS = 8000;
 const ACQUIRE = 1, RELEASE = 2, GRANTED = 3, DENIED = 4;
 const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends.';
+// Frames the device can hold at once: protocol 4 firmware triple-buffers, so
+// the next frame uploads while the FPGA is busy with the previous one.
+const WINDOW = { '3': 1, '4': 3 };
 
 function validImage(message) {
   if (!(message instanceof ArrayBuffer) || message.byteLength < 6) return false;
@@ -58,13 +61,13 @@ export default {
       if (!matches(request.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1], env.DEVICE_TOKEN)) {
         return new Response('Forbidden', { status: 403 });
       }
-      if (request.headers.get('X-Camera-Protocol') !== '3') {
+      if (!WINDOW[request.headers.get('X-Camera-Protocol')]) {
         return new Response('ESP32 firmware update required', { status: 426 });
       }
     }
     // Forward only the trusted role to the internal object. Each deployment pairs one device.
     return env.CAMERA.getByName('camera').fetch(`https://relay.internal/${role}`, {
-      headers: { Upgrade: 'websocket' },
+      headers: { Upgrade: 'websocket', 'X-Camera-Window': String(WINDOW[request.headers.get('X-Camera-Protocol')] ?? 1) },
     });
   },
 };
@@ -102,7 +105,8 @@ export class CameraRelay extends DurableObject {
     const [client, server] = Object.values(new WebSocketPair());
     const headers = role === 'phone' ? { 'Sec-WebSocket-Protocol': PROTOCOL } : {};
     this.ctx.acceptWebSocket(server, [role]);
-    const state = { role, connection: crypto.randomUUID() };
+    const state = { role, connection: crypto.randomUUID(), pending: [] };
+    if (role === 'device') state.window = Number(request.headers.get('X-Camera-Window')) || 1;
     server.serializeAttachment(state);
 
     const others = this.ctx.getWebSockets(role).filter(socket => socket !== server && socket.readyState === WebSocket.OPEN);
@@ -119,7 +123,7 @@ export class CameraRelay extends DurableObject {
       }
       const device = this.socket('device');
       const attached = device?.deserializeAttachment();
-      if (others.some(phone => phone.deserializeAttachment().leaseId) || attached?.leaseId || attached?.pending) {
+      if (others.some(phone => phone.deserializeAttachment().leaseId) || attached?.leaseId || attached?.pending?.length) {
         this.stopPhone(server, BUSY_MESSAGE);
       } else if (!device) {
         this.stopPhone(server, 'ESP32 is offline.');
@@ -156,13 +160,15 @@ export class CameraRelay extends DurableObject {
       const state = device.deserializeAttachment();
       if (state.leaseId !== sender.leaseId) { this.stopPhone(socket, BUSY_MESSAGE); return; }
       const id = new DataView(message).getUint32(0);
-      if (state.pending) {
-        if (Date.now() - state.pending.since > 25000) device.close(1011, 'FPGA receipt timed out');
+      const pending = state.pending ?? [];
+      if (pending.length >= (state.window ?? 1)) {
+        if (Date.now() - pending[0].since > 25000) device.close(1011, 'FPGA receipt timed out');
         socket.send(JSON.stringify({ id, ok: false, error: 'ESP32 is still processing a frame. Try again.' }));
         return;
       }
       // Store ownership on the device socket so an old receipt cannot reach a new browser.
-      device.serializeAttachment({ ...state, display: null, pending: { id, owner: sender.connection, since: Date.now(), size: message.byteLength - 6 } });
+      // The device answers frames in the order it received them.
+      device.serializeAttachment({ ...state, pending: [...pending, { id, owner: sender.connection, since: Date.now(), size: message.byteLength - 6 }] });
       device.send(message);
       return;
     }
@@ -179,7 +185,7 @@ export class CameraRelay extends DurableObject {
       const expiresAt = Date.now() + CAMERA_SESSION_MS;
       phone.serializeAttachment({ ...session, granted: true, expiresAt });
       await this.ctx.storage.setAlarm(expiresAt);
-      phone.send(JSON.stringify({ ready: true, timingClock: true }));
+      phone.send(JSON.stringify({ ready: true, timingClock: true, window: sender.window ?? 1 }));
       return;
     }
     if (message instanceof ArrayBuffer && message.byteLength === 8) {
@@ -196,16 +202,17 @@ export class CameraRelay extends DurableObject {
       return;
     }
     const id = new DataView(message).getUint32(0);
-    if (!sender.pending || id !== sender.pending.id) {
+    const [frame, ...rest] = sender.pending ?? [];
+    if (!frame || id !== frame.id) {
       socket.close(1008, 'Unexpected ESP32 receipt');
       return;
     }
-    socket.serializeAttachment({ ...sender, pending: null, display: sender.pending });
+    socket.serializeAttachment({ ...sender, pending: rest, display: frame });
     const phone = this.socket('phone');
-    if (phone?.deserializeAttachment().connection !== sender.pending.owner) return;
+    if (phone?.deserializeAttachment().connection !== frame.owner) return;
     const [, , , , status, classification, displayed] = new Uint8Array(message);
     const result = status & 1
-      ? { id, ok: true, spiBytes: sender.pending.size, classification: CLASSES[classification] ?? null, videoDisplayed: status & 2 ? displayed : null }
+      ? { id, ok: true, spiBytes: frame.size, classification: CLASSES[classification] ?? null, videoDisplayed: status & 2 ? displayed : null }
       : { id, ok: false, error: 'ESP32 could not deliver the frame. Check the FPGA and serial log.' };
     // Failed receipts reuse the classification byte. Older firmware sends 0xff.
     if (!result.ok && classification === 1) {

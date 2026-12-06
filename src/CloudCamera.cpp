@@ -20,15 +20,24 @@ constexpr size_t Pixels = 320 * 320;
 constexpr size_t HeaderBytes = IdBytes + 2;
 constexpr size_t MaxFrameBytes = HeaderBytes + Pixels * 3;
 constexpr uint8_t Acquire = 1, Release = 2, Granted = 3, Denied = 4;
+// Relay protocol 4: three frame buffers. The socket task fills one while the
+// Arduino loop sends another to the FPGA, so the network and the FPGA work
+// at the same time. The relay never has more than Slots frames outstanding.
+constexpr size_t Slots = 3;
+struct Slot {
+  uint8_t* data;
+  size_t received;
+  bool ready;          // complete; owned by the loop until it has replied
+  uint64_t receivedAt;
+};
 esp_websocket_client_handle_t client;
 SemaphoreHandle_t mutex;
-uint8_t* frame;
-size_t received;
+Slot slots[Slots];
+size_t fillSlot, sendSlot;   // next slot to fill / to send, in arrival order
 uint32_t activeLease;
 uint8_t leasePacket[5], leaseReply[5];
 size_t leaseBytes;
-bool pending, processing, disconnected;
-uint64_t receivedAt;
+bool processing, disconnected;
 uint32_t displayLease;
 uint8_t displayReceipt[8];
 uint32_t displayDeadline;
@@ -44,9 +53,14 @@ void writeBigEndian(uint8_t* output, uint64_t value, size_t size) {
   while (size) { output[--size] = value & 255; value >>= 8; }
 }
 
+bool anyReady() {
+  for (const auto& slot : slots) if (slot.ready) return true;
+  return false;
+}
+
 void clearSession() {
-  received = 0;
-  pending = false;
+  for (auto& slot : slots) slot.received = 0, slot.ready = false;
+  fillSlot = sendSlot = 0;
   activeLease = 0;
   leaseBytes = 0;
   leaseReply[0] = 0;
@@ -72,7 +86,7 @@ void receiveLease(const esp_websocket_event_data_t& part) {
   memcpy(&id, leasePacket + 1, IdBytes); // The ID is opaque on the device.
   if (!id) return;
   if (leasePacket[0] == Acquire) {
-    const bool available = !activeLease && !pending && !processing;
+    const bool available = !activeLease && !anyReady() && !processing;
     if (available) activeLease = id;
     leaseReply[0] = available ? Granted : Denied;
     memcpy(leaseReply + 1, &id, IdBytes);
@@ -100,14 +114,18 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
   if (part.payload_len == static_cast<int>(sizeof(leasePacket))) {
     receiveLease(part);
   } else if (part.payload_len >= static_cast<int>(HeaderBytes) && part.payload_len <= static_cast<int>(MaxFrameBytes) &&
-             activeLease && !pending && !processing) {
+             activeLease && !slots[fillSlot].ready) {
+    auto& slot = slots[fillSlot];
     const auto offset = static_cast<size_t>(part.payload_offset);
-    if (offset == 0) received = 0;
-    if (offset == received) {
-      memcpy(frame + offset, part.data_ptr, part.data_len);
-      received += part.data_len;
-      pending = received == static_cast<size_t>(part.payload_len);
-      if (pending) receivedAt = wallTimeMs();
+    if (offset == 0) slot.received = 0;
+    if (offset == slot.received) {
+      memcpy(slot.data + offset, part.data_ptr, part.data_len);
+      slot.received += part.data_len;
+      if (slot.received == static_cast<size_t>(part.payload_len)) {
+        slot.ready = true;
+        slot.receivedAt = wallTimeMs();
+        fillSlot = (fillSlot + 1) % Slots;
+      }
     }
   }
   xSemaphoreGive(mutex);
@@ -138,32 +156,35 @@ void startCloudCamera() {
   // Require an accurate clock before attempting TLS certificate validation.
   configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
   mutex = xSemaphoreCreateMutex();
-  frame = static_cast<uint8_t*>(heap_caps_malloc(MaxFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!mutex || !frame) {
+  bool allocated = mutex;
+  for (auto& slot : slots) {
+    slot.data = static_cast<uint8_t*>(heap_caps_malloc(MaxFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    allocated = allocated && slot.data;
+  }
+  if (!allocated) {
     if (mutex) vSemaphoreDelete(mutex);
-    free(frame);
     mutex = nullptr;
-    frame = nullptr;
-    Serial.println("[cloud] Could not allocate the video buffer in PSRAM.");
+    for (auto& slot : slots) { free(slot.data); slot.data = nullptr; }
+    Serial.println("[cloud] Could not allocate the video buffers in PSRAM.");
   }
 }
 
 bool cloudCameraBusy() {
   if (!mutex) return false;
   xSemaphoreTake(mutex, portMAX_DELAY);
-  const bool busy = activeLease || pending;
+  const bool busy = activeLease || anyReady();
   xSemaphoreGive(mutex);
   return busy;
 }
 
 void serviceCloudCamera(SpiLink& link, bool spiReady) {
-  if (!frame) return;
+  if (!mutex) return;
   static uint32_t nextAttempt;
   if (!client) {
     if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1735689600) return;
     if (nextAttempt && static_cast<int32_t>(millis() - nextAttempt) < 0) return;
     nextAttempt = millis() + 10000;
-    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 3\r\n";
+    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 4\r\n";
     esp_websocket_client_config_t config{};
     config.uri = secrets::CLOUD_URL;
     config.headers = authorization.c_str();
@@ -201,7 +222,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     }
     return;
   }
-  if (!pending) {
+  if (!slots[sendSlot].ready) {
     const bool watchDisplay = displayLease && displayLease == activeLease && static_cast<int32_t>(millis() - displayDeadline) < 0;
     if (!watchDisplay) displayLease = 0;
     xSemaphoreGive(mutex);
@@ -215,11 +236,13 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     }
     return;
   }
-  pending = false;
+  // The slot stays ready (so the socket task leaves it alone) until the reply.
+  const Slot slot = slots[sendSlot];
   processing = true;
+  const uint8_t* frame = slot.data;
   memcpy(receipt, frame, IdBytes);
-  const size_t size = received - HeaderBytes;
-  const uint64_t arrivalMs = receivedAt;
+  const size_t size = slot.received - HeaderBytes;
+  const uint64_t arrivalMs = slot.receivedAt;
   const uint32_t lease = activeLease;
   displayLease = 0;
   const uint8_t format = frame[4], animal = frame[5];
@@ -256,6 +279,12 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     memcpy(displayReceipt, receipt, IdBytes);
   }
   processing = false;
+  // Free the slot, unless a disconnect already cleared every slot meanwhile.
+  if (current && slots[sendSlot].ready) {
+    slots[sendSlot].ready = false;
+    slots[sendSlot].received = 0;
+    sendSlot = (sendSlot + 1) % Slots;
+  }
   xSemaphoreGive(mutex);
   writeBigEndian(receipt + 27, wallTimeMs(), 8);
   if (current && !sendReceipt(receipt, sizeof(receipt))) {

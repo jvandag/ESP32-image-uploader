@@ -29,7 +29,7 @@
   let timing = $state(null);
   let jpeg = $state(true);
   let rgbOnly = $state(false);
-  let quality = $state(95);
+  let quality = $state(75);
   let facing = $state(defaultCameraFacing());
 
   function disconnect(errorMessage) {
@@ -136,22 +136,31 @@
       const frameTimings = [];
       let lastFrameTime = -1;
 
-      async function sendFrame() {
-        if (signal.aborted) return;
-        if (Date.now() >= expiresAt) { expireSession(); return; }
-        if (video.readyState < 2 || video.currentTime === lastFrameTime) {
-          if (video.requestVideoFrameCallback) {
-            const preview = video;
-            const callback = preview.requestVideoFrameCallback(sendFrame);
-            cancelPendingFrame = () => preview.cancelVideoFrameCallback(callback);
-          } else {
-            const callback = requestAnimationFrame(sendFrame);
-            cancelPendingFrame = () => cancelAnimationFrame(callback);
-          }
-          return;
+      // Frames allowed in flight: the cloud relay reports how many the ESP32
+      // can buffer; the local HTTP server takes one request at a time.
+      const maxInFlight = sendCloud?.window ?? 1;
+      let inFlight = 0, capturing = false, waitingForFrame = false;
+
+      function nextFrame() {
+        if (waitingForFrame) return;
+        waitingForFrame = true;
+        const run = () => { waitingForFrame = false; cancelPendingFrame = undefined; void sendFrame(); };
+        if (video.requestVideoFrameCallback) {
+          const preview = video;
+          const callback = preview.requestVideoFrameCallback(run);
+          cancelPendingFrame = () => preview.cancelVideoFrameCallback(callback);
+        } else {
+          const callback = requestAnimationFrame(run);
+          cancelPendingFrame = () => cancelAnimationFrame(callback);
         }
-        cancelPendingFrame = undefined;
+      }
+
+      async function sendFrame() {
+        if (signal.aborted || capturing || inFlight >= maxInFlight) return;
+        if (Date.now() >= expiresAt) { expireSession(); return; }
+        if (video.readyState < 2 || video.currentTime === lastFrameTime) { nextFrame(); return; }
         lastFrameTime = video.currentTime;
+        capturing = true;
         let compressionMs;
         try {
           const { videoWidth: width, videoHeight: height } = video;
@@ -172,20 +181,29 @@
           }
           if (signal.aborted) return;
           if (Date.now() >= expiresAt) { expireSession(); return; }
-          let result;
           const frameStarted = performance.now();
+          let delivery;
           if (sendCloud) {
-            result = await sendCloud(new Uint8Array(await body.arrayBuffer()), compressed ? 0 : 16);
+            delivery = sendCloud(new Uint8Array(await body.arrayBuffer()), compressed ? 0 : 16);
           } else {
             const form = new FormData();
             form.append('image', body, compressed ? 'frame.jpg' : 'frame.rgb');
             const format = compressed ? `format=jpeg&bytes=${body.size}` : 'depth=16';
-            const response = await fetch(`/api/image?mode=video&${format}`, {
+            delivery = fetch(`/api/image?mode=video&${format}`, {
               method: 'POST', body: form, signal: AbortSignal.any([signal, AbortSignal.timeout(25000)]),
+            }).then(async response => {
+              const result = await response.json().catch(() => null);
+              if (!response.ok && !result) throw new Error('The ESP32 could not deliver the video frame.');
+              return result;
             });
-            result = await response.json().catch(() => null);
-            if (!response.ok && !result) throw new Error('The ESP32 could not deliver the video frame.');
           }
+          inFlight += 1;
+          capturing = false;
+          // Capture and encode the next camera frame while this one travels.
+          void sendFrame();
+          let result;
+          try { result = await delivery; }
+          finally { inFlight -= 1; }
           if (signal.aborted) return;
           timing = { ...(result?.timing ?? { ...result, totalMs: performance.now() - frameStarted }), compressionMs };
           if (compressed && !result?.ok && result?.code === 'jpeg-video-unsupported') {
@@ -205,8 +223,8 @@
             if (Number.isInteger(displayCounter) && displayCounter >= 0) {
               const completed = (count - displayCounter + 256) % 256;
               // A reset can look like a rollover. Only two queued frames plus
-              // the current upload can finish between consecutive samples.
-              if (completed <= 3) displayed = Math.min(frames, displayed + completed);
+              // the uploads in flight can finish between consecutive samples.
+              if (completed <= 2 + maxInFlight) displayed = Math.min(frames, displayed + completed);
             }
             displayCounter = count;
             hasDisplayCounter = true;
@@ -224,6 +242,7 @@
           // Sample the newest camera frame as soon as the sender is available.
           void sendFrame();
         } catch (e) {
+          capturing = false;
           if (signal.aborted) return;
           if (e.timing) timing = { ...e.timing, compressionMs };
           else if (Number.isFinite(compressionMs)) timing = { ...timing, compressionMs };
