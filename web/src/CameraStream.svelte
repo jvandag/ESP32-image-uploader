@@ -11,6 +11,7 @@
   let error = $state('');
   let fps = $state(0);
   let frames = 0;
+  let shownSeq = 0;
   let windowStart = performance.now();
   let closed = false;
 
@@ -37,10 +38,15 @@
       // Acknowledge once the frame can be shown: the relay sends a viewer at
       // most two unacknowledged frames, so a slow connection skips frames.
       loaded.onload = loaded.onerror = () => {
+        if (socket?.readyState === WebSocket.OPEN) socket.send('ACK');
+        // The ESP32 compresses two frames at once, so one can overtake the
+        // other; a sequence number below the last shown is an older frame.
+        // (A much lower one means the FPGA started counting again.)
+        if (frame.seq <= shownSeq && shownSeq - frame.seq < 100) { URL.revokeObjectURL(url); return; }
+        shownSeq = frame.seq;
         if (image) URL.revokeObjectURL(image);
         image = url;
         label = frame.label ?? '';
-        if (socket?.readyState === WebSocket.OPEN) socket.send('ACK');
         frames++;
         const now = performance.now();
         if (now - windowStart >= 1000) {

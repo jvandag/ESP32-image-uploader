@@ -141,7 +141,10 @@ bool SpiLink::exchange(uint8_t command, uint32_t mailbox, const uint8_t* data, s
   // Polling (busy-wait) transfers: these are short, and an interrupt round
   // trip costs more than the transfer itself.
   csLow();
-  const esp_err_t result = spi_device_polling_transmit(device_, &transaction);
+  // Camera frames: 1 KB READs back to back. Waiting on the interrupt leaves
+  // this core to a JPEG encoder during each ~0.4 ms transfer.
+  const esp_err_t result = waitForSpi_ ? spi_device_transmit(device_, &transaction)
+                                       : spi_device_polling_transmit(device_, &transaction);
   csHigh();
   return result == ESP_OK && parseHeader(rx_, command, size);
 }
@@ -181,7 +184,10 @@ bool SpiLink::readReplies() {
 void SpiLink::consume(const uint8_t* data, size_t size) {
   // A frame the FPGA gave up on (it drops one when nothing is read for 2 s)
   // would otherwise swallow the text after it.
-  if (binLeft_ && millis() - binLast_ > 3000) binLeft_ = 0, binDst_ = nullptr;
+  if (binLeft_ && millis() - binLast_ > 3000) {
+    if (binDst_) sinks_[sinkCount_++] = binDst_;   // the buffer goes back to the queue
+    binLeft_ = 0, binDst_ = nullptr;
+  }
   size_t i = 0;
   while (i < size) {
     if (binLeft_) {
@@ -190,9 +196,10 @@ void SpiLink::consume(const uint8_t* data, size_t size) {
       binGot_ += n; binLeft_ -= n; i += n;
       binLast_ = millis();
       if (!binLeft_ && binDst_) {
-        doneFrame_ = binDst_;
-        doneSeq_ = binSeq_;
-        memcpy(doneLabel_, binLabel_, sizeof(doneLabel_));
+        auto& done = done_[doneCount_++];       // a sink was free, so is a place here
+        done.data = binDst_;
+        done.seq = binSeq_;
+        memcpy(done.label, binLabel_, sizeof(done.label));
         binDst_ = nullptr;
       }
       continue;
@@ -222,8 +229,12 @@ void SpiLink::handleLine() {
       binLast_ = millis();
       binSeq_ = seq;
       memcpy(binLabel_, label, sizeof(binLabel_));
-      binDst_ = doneFrame_ ? nullptr : sink_;    // one complete frame at a time
-      if (binDst_) sink_ = nullptr;
+      binDst_ = nullptr;
+      if (sinkCount_) {
+        binDst_ = sinks_[0];
+        for (int i = 1; i < sinkCount_; ++i) sinks_[i - 1] = sinks_[i];
+        --sinkCount_;
+      }
     }
     return;
   }
@@ -259,27 +270,39 @@ void SpiLink::handleLine() {
 
 bool SpiLink::pumpFrames(uint32_t timeoutMs) {
   const uint32_t start = millis();
-  while (!doneFrame_ && millis() - start < timeoutMs) {
+  bool ok = true;
+  waitForSpi_ = true;
+  while (!doneCount_ && millis() - start < timeoutMs) {
     if (!available_) {
-      // Nothing known to be waiting: cheap status polls until there is.
-      if (!exchange(0)) return false;
-      if (!available_) { delayMicroseconds(200); continue; }
+      // Nothing known to be waiting: status polls, sleeping in between so
+      // the encoder on this core can run.
+      if (!(ok = exchange(0))) break;
+      if (!available_) { vTaskDelay(1); continue; }
     }
-    if (!exchange(2, 0, nullptr, 1024)) return false;
+    if (!(ok = exchange(2, 0, nullptr, 1024))) break;
     const size_t got = std::min<size_t>(available_, 1024);
     available_ -= static_cast<uint16_t>(got);
     consume(rx_ + kHeader, got);
   }
-  return doneFrame_ != nullptr;
+  waitForSpi_ = false;
+  return ok && doneCount_ > 0;
+}
+
+bool SpiLink::addFrameSink(uint8_t* buffer) {
+  // sinks + complete frames + the frame being read never exceed the queue
+  if (sinkCount_ + doneCount_ + (binDst_ ? 1 : 0) >= kFrameQueue) return false;
+  sinks_[sinkCount_++] = buffer;
+  return true;
 }
 
 uint8_t* SpiLink::takeFrame(uint32_t& seq, char* label, size_t labelSize) {
-  uint8_t* frame = doneFrame_;
-  if (!frame) return nullptr;
-  seq = doneSeq_;
-  snprintf(label, labelSize, "%s", doneLabel_);
-  doneFrame_ = nullptr;
-  return frame;
+  if (!doneCount_) return nullptr;
+  const Done frame = done_[0];
+  for (int i = 1; i < doneCount_; ++i) done_[i - 1] = done_[i];
+  --doneCount_;
+  seq = frame.seq;
+  snprintf(label, labelSize, "%s", frame.label);
+  return frame.data;
 }
 
 bool SpiLink::readBench(uint8_t* dst, size_t bytes, uint32_t& us, uint32_t& reads, uint32_t& bad) {

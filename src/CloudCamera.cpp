@@ -69,13 +69,21 @@ uint32_t outGeneration;    // bumped when a session ends, so a late send is not 
 // viewer count (3 bytes: 7, count high, count low); the device reports whether
 // the FPGA offers the camera (4 bytes: 'S', 0/1, 0, 0) and, while anyone
 // watches, sends frames: "CAM1", sequence (4), class (0-3, 0xFE none),
-// JPEG quality, 2 reserved, then the JPEG. Three stages run at once: the
-// Arduino loop reads a frame from the FPGA, encodeTask compresses the one
-// before, sendTask uploads the one before that.
+// JPEG quality, 2 reserved, then the JPEG. The stages run at once: the
+// Arduino loop reads a frame from the FPGA, two encodeTasks (one per core: a
+// 320x320 software encode takes ~200 ms) compress earlier ones, sendTask
+// uploads them. The loop runs above the core-1 encoder, and its SPI reads
+// wait on interrupts, so the encoder gets the time in between.
 constexpr uint8_t ViewersPacket = 7, CameraStatusPacket = 'S';
 constexpr size_t StreamHeader = 12, JpegCapacity = 96 * 1024;
 constexpr uint8_t StreamQuality = 60;
 constexpr size_t StreamPsramNeeded = 3 * 1024 * 1024;
+constexpr int StreamBuffers = 3;
+// Diagnostics on the USB console every 10 s while streaming.
+struct {
+  uint32_t read, dropped, encoded, encodeMs, sent, sendMs, bytes;
+} streamStats;
+portMUX_TYPE statsLock = portMUX_INITIALIZER_UNLOCKED;
 struct RawFrame { uint8_t* data; uint32_t seq; uint8_t label; };
 struct JpegFrame { uint8_t* data; size_t size; };
 QueueHandle_t rawFree, rawFull, jpegFree, jpegFull;
@@ -263,9 +271,14 @@ void encodeTask(void*) {
     xQueueReceive(rawFull, &raw, portMAX_DELAY);
     xQueueReceive(jpegFree, &out, portMAX_DELAY);
     JpegSink sink{out, 0, false};
+    const uint32_t started = millis();
     const bool ok = fmt2jpg_cb(raw.data, SpiLink::kCameraFrameBytes, 320, 320, PIXFORMAT_RGB565, StreamQuality,
                                jpegWrite, &sink) && !sink.overflow && sink.size > 4;
     xQueueSend(rawFree, &raw.data, portMAX_DELAY);
+    portENTER_CRITICAL(&statsLock);
+    streamStats.encoded++;
+    streamStats.encodeMs += millis() - started;
+    portEXIT_CRITICAL(&statsLock);
     if (!ok) { xQueueSend(jpegFree, &out, portMAX_DELAY); continue; }
     memcpy(out, "CAM1", 4);
     writeBigEndian(out + 4, raw.seq, 4);
@@ -286,7 +299,15 @@ void sendTask(void*) {
     const bool wanted = client && !disconnected && viewers;
     xSemaphoreGive(mutex);
     if (wanted && esp_websocket_client_is_connected(client)) {
-      esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(frame.data), frame.size, pdMS_TO_TICKS(2000));
+      const uint32_t started = millis();
+      if (esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(frame.data), frame.size,
+                                        pdMS_TO_TICKS(2000)) == static_cast<int>(frame.size)) {
+        portENTER_CRITICAL(&statsLock);
+        streamStats.sent++;
+        streamStats.sendMs += millis() - started;
+        streamStats.bytes += frame.size;
+        portEXIT_CRITICAL(&statsLock);
+      }
     }
     xSemaphoreGive(clientMutex);
     xQueueSend(jpegFree, &frame.data, portMAX_DELAY);
@@ -296,19 +317,23 @@ void sendTask(void*) {
 void startStream() {
   if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < StreamPsramNeeded) return;
   clientMutex = xSemaphoreCreateMutex();
-  rawFree = xQueueCreate(2, sizeof(uint8_t*));
-  rawFull = xQueueCreate(2, sizeof(RawFrame));
-  jpegFree = xQueueCreate(2, sizeof(uint8_t*));
-  jpegFull = xQueueCreate(2, sizeof(JpegFrame));
+  rawFree = xQueueCreate(StreamBuffers, sizeof(uint8_t*));
+  rawFull = xQueueCreate(StreamBuffers, sizeof(RawFrame));
+  jpegFree = xQueueCreate(StreamBuffers, sizeof(uint8_t*));
+  jpegFull = xQueueCreate(StreamBuffers, sizeof(JpegFrame));
   if (!clientMutex || !rawFree || !rawFull || !jpegFree || !jpegFull) return;
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < StreamBuffers; ++i) {
     uint8_t* raw = static_cast<uint8_t*>(heap_caps_malloc(SpiLink::kCameraFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     uint8_t* jpeg = static_cast<uint8_t*>(heap_caps_malloc(JpegCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!raw || !jpeg) return;
     xQueueSend(rawFree, &raw, 0);
     xQueueSend(jpegFree, &jpeg, 0);
   }
-  if (xTaskCreatePinnedToCore(encodeTask, "camEncode", 8192, nullptr, 2, nullptr, 0) != pdPASS ||
+  // The Arduino loop (core 1) goes above the core-1 encoder: when an SPI
+  // transfer finishes, the loop continues at once.
+  vTaskPrioritySet(nullptr, 3);
+  if (xTaskCreatePinnedToCore(encodeTask, "camEncode0", 8192, nullptr, 2, nullptr, 0) != pdPASS ||
+      xTaskCreatePinnedToCore(encodeTask, "camEncode1", 8192, nullptr, 2, nullptr, 1) != pdPASS ||
       xTaskCreatePinnedToCore(sendTask, "camSend", 6144, nullptr, 3, nullptr, 0) != pdPASS) return;
   streamReady = true;
 }
@@ -340,16 +365,38 @@ void serviceStream(SpiLink& link, bool spiReady) {
     link.requestCameraFrames();
     lastRequest = millis() | 1;
   }
-  if (!link.frameSink()) {
-    uint8_t* buffer;
-    if (xQueueReceive(rawFree, &buffer, 0) == pdTRUE) link.setFrameSink(buffer);
+  // Every free buffer goes to the link ahead of time.
+  uint8_t* buffer;
+  while (xQueueReceive(rawFree, &buffer, 0) == pdTRUE) {
+    if (!link.addFrameSink(buffer)) { xQueueSendToFront(rawFree, &buffer, 0); break; }
   }
   link.pumpFrames(120);
   uint32_t seq;
   char label[8];
-  if (uint8_t* frame = link.takeFrame(seq, label, sizeof(label))) {
+  static uint32_t lastSeq;
+  while (uint8_t* frame = link.takeFrame(seq, label, sizeof(label))) {
     const RawFrame raw{frame, seq, streamLabel(label)};
-    xQueueSend(rawFull, &raw, 0);     // two buffers, two queue places: never full
+    xQueueSend(rawFull, &raw, 0);     // as many queue places as buffers: never full
+    portENTER_CRITICAL(&statsLock);
+    streamStats.read++;
+    // frames the FPGA sent while no buffer was free (read and dropped)
+    if (lastSeq && seq > lastSeq + 1) streamStats.dropped += seq - lastSeq - 1;
+    portEXIT_CRITICAL(&statsLock);
+    lastSeq = seq;
+  }
+  static uint32_t lastReport;
+  if (millis() - lastReport >= 10000) {
+    lastReport = millis();
+    portENTER_CRITICAL(&statsLock);
+    const auto stats = streamStats;
+    streamStats = {};
+    portEXIT_CRITICAL(&statsLock);
+    if (stats.read) {
+      ESP_LOGE("stream", "10 s: %u frames read from the FPGA, %u dropped (no buffer), %u encoded (avg %u ms), "
+               "%u sent (avg %u ms, %u bytes)", unsigned(stats.read), unsigned(stats.dropped), unsigned(stats.encoded),
+               unsigned(stats.encoded ? stats.encodeMs / stats.encoded : 0), unsigned(stats.sent),
+               unsigned(stats.sent ? stats.sendMs / stats.sent : 0), unsigned(stats.sent ? stats.bytes / stats.sent : 0));
+    }
   }
 }
 

@@ -78,14 +78,16 @@ class SpiLink {
   // Camera mode with streaming allowed (SW13 down), from the last status word.
   bool cameraStreamAllowed() const { return (user_ & 0x0001) && !(user_ & 0x0080) && (user_ & 0x0100); }
   bool requestCameraFrames() { return exchange(4, 0x04000000u); }
-  // Where the next frame goes (kCameraFrameBytes); nullptr: frames are read
-  // and dropped. Taken by the next CAMFRAME line.
-  void setFrameSink(uint8_t* buffer) { sink_ = buffer; }
-  uint8_t* frameSink() const { return sink_; }
-  // Read until a frame has arrived in the sink or timeoutMs passes.
+  // Buffers (kCameraFrameBytes each) for the next frames, used in order; a
+  // frame that arrives with none queued is read and dropped. Queue them
+  // ahead: the next frame's header often comes in the same read as the end
+  // of the previous frame.
+  static constexpr int kFrameQueue = 4;
+  bool addFrameSink(uint8_t* buffer);
+  // Read until a frame has arrived or timeoutMs passes.
   bool pumpFrames(uint32_t timeoutMs);
-  // A frame arrived: its buffer (the old sink), sequence number and class
-  // ("bird".."horse", "none"). Clear it with takeFrame().
+  // The oldest complete frame: its buffer, sequence number and class
+  // ("bird".."horse", "none"); nullptr if none.
   uint8_t* takeFrame(uint32_t& seq, char* label, size_t labelSize);
  private:
   // One complete CS-low header+payload transaction. command bits are WRITE=1,
@@ -106,13 +108,17 @@ class SpiLink {
   // binary camera frame after each CAMFRAME line.
   void consume(const uint8_t* data, size_t size);
   void handleLine();
-  uint8_t* sink_ = nullptr;        // buffer for the next camera frame
+  bool waitForSpi_ = false;        // block (interrupt) instead of busy-waiting on transfers
+  uint8_t* sinks_[kFrameQueue] = {};   // buffers for the next frames, in order
+  int sinkCount_ = 0;
+  struct Done { uint8_t* data; uint32_t seq; char label[8]; };
+  Done done_[kFrameQueue] = {};        // complete frames, oldest first
+  int doneCount_ = 0;
   uint8_t* binDst_ = nullptr;      // frame being read (nullptr: dropping it)
   size_t binLeft_ = 0, binGot_ = 0;
   uint32_t binLast_ = 0;           // millis() of the last frame byte
-  uint8_t* doneFrame_ = nullptr;   // complete frame not taken yet
-  uint32_t doneSeq_ = 0, binSeq_ = 0;
-  char doneLabel_[8] = "", binLabel_[8] = "";
+  uint32_t binSeq_ = 0;
+  char binLabel_[8] = "";
   // Chip select: by the SPI peripheral (single-line build), or by software
   // when a second (quad) device shares the bus and the CS pin.
   void csLow();
