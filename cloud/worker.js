@@ -8,9 +8,16 @@ const TOKEN = /^[a-f0-9]{64}$/;
 const LEASE_TIMEOUT_MS = 8000;
 const ACQUIRE = 1, RELEASE = 2, GRANTED = 3, DENIED = 4;
 const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends.';
-// Frames the device can hold at once: protocol 4 firmware triple-buffers, so
-// the next frame uploads while the FPGA is busy with the previous one.
-const WINDOW = { '3': 1, '4': 3 };
+// Frames the device can hold at once. Protocol 4 firmware buffers several, so
+// the next frames upload while the FPGA is busy with the previous one; it
+// reports how many in X-Camera-Window (the first protocol 4 firmware had 3).
+const PROTOCOLS = ['3', '4'];
+const MAX_WINDOW = 8;
+function deviceWindow(headers) {
+  if (headers.get('X-Camera-Protocol') === '3') return 1;
+  const window = Number(headers.get('X-Camera-Window') ?? 3);
+  return Number.isInteger(window) ? Math.min(MAX_WINDOW, Math.max(1, window)) : 3;
+}
 
 function validImage(message) {
   if (!(message instanceof ArrayBuffer) || message.byteLength < 6) return false;
@@ -61,13 +68,13 @@ export default {
       if (!matches(request.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1], env.DEVICE_TOKEN)) {
         return new Response('Forbidden', { status: 403 });
       }
-      if (!WINDOW[request.headers.get('X-Camera-Protocol')]) {
+      if (!PROTOCOLS.includes(request.headers.get('X-Camera-Protocol'))) {
         return new Response('ESP32 firmware update required', { status: 426 });
       }
     }
     // Forward only the trusted role to the internal object. Each deployment pairs one device.
     return env.CAMERA.getByName('camera').fetch(`https://relay.internal/${role}`, {
-      headers: { Upgrade: 'websocket', 'X-Camera-Window': String(WINDOW[request.headers.get('X-Camera-Protocol')] ?? 1) },
+      headers: { Upgrade: 'websocket', 'X-Camera-Window': String(role === 'device' ? deviceWindow(request.headers) : 1) },
     });
   },
 };

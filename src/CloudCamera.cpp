@@ -20,10 +20,14 @@ constexpr size_t Pixels = 320 * 320;
 constexpr size_t HeaderBytes = IdBytes + 2;
 constexpr size_t MaxFrameBytes = HeaderBytes + Pixels * 3;
 constexpr uint8_t Acquire = 1, Release = 2, Granted = 3, Denied = 4;
-// Relay protocol 4: three frame buffers. The socket task fills one while the
-// Arduino loop sends another to the FPGA, so the network and the FPGA work
-// at the same time. The relay never has more than Slots frames outstanding.
-constexpr size_t Slots = 3;
+// Relay protocol 4: several frame buffers. The socket task fills one while the
+// Arduino loop sends another to the FPGA, so the network and the FPGA work at
+// the same time. The internet round trip (~300 ms) divided by the frames in
+// flight sets the frame rate, so the firmware takes as many buffers as PSRAM
+// allows (up to MaxSlots, leaving PsramReserve free) and tells the relay, which
+// never has more than that many frames outstanding.
+constexpr size_t MaxSlots = 6;
+constexpr size_t PsramReserve = 1024 * 1024;
 struct Slot {
   uint8_t* data;
   size_t received;
@@ -32,7 +36,8 @@ struct Slot {
 };
 esp_websocket_client_handle_t client;
 SemaphoreHandle_t mutex;
-Slot slots[Slots];
+Slot slots[MaxSlots];
+size_t slotCount;
 size_t fillSlot, sendSlot;   // next slot to fill / to send, in arrival order
 uint32_t activeLease;
 uint8_t leasePacket[5], leaseReply[5];
@@ -54,7 +59,7 @@ void writeBigEndian(uint8_t* output, uint64_t value, size_t size) {
 }
 
 bool anyReady() {
-  for (const auto& slot : slots) if (slot.ready) return true;
+  for (size_t i = 0; i < slotCount; ++i) if (slots[i].ready) return true;
   return false;
 }
 
@@ -124,7 +129,7 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
       if (slot.received == static_cast<size_t>(part.payload_len)) {
         slot.ready = true;
         slot.receivedAt = wallTimeMs();
-        fillSlot = (fillSlot + 1) % Slots;
+        fillSlot = (fillSlot + 1) % slotCount;
       }
     }
   }
@@ -156,17 +161,20 @@ void startCloudCamera() {
   // Require an accurate clock before attempting TLS certificate validation.
   configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
   mutex = xSemaphoreCreateMutex();
-  bool allocated = mutex;
-  for (auto& slot : slots) {
-    slot.data = static_cast<uint8_t*>(heap_caps_malloc(MaxFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    allocated = allocated && slot.data;
+  slotCount = 0;
+  while (mutex && slotCount < MaxSlots &&
+         (slotCount == 0 || heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= MaxFrameBytes + PsramReserve)) {
+    auto* data = static_cast<uint8_t*>(heap_caps_malloc(MaxFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!data) break;
+    slots[slotCount++].data = data;
   }
-  if (!allocated) {
+  if (!slotCount) {
     if (mutex) vSemaphoreDelete(mutex);
     mutex = nullptr;
-    for (auto& slot : slots) { free(slot.data); slot.data = nullptr; }
     Serial.println("[cloud] Could not allocate the video buffers in PSRAM.");
+    return;
   }
+  Serial.printf("[cloud] %u video frame buffers\n", static_cast<unsigned>(slotCount));
 }
 
 bool cloudCameraBusy() {
@@ -184,7 +192,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1735689600) return;
     if (nextAttempt && static_cast<int32_t>(millis() - nextAttempt) < 0) return;
     nextAttempt = millis() + 10000;
-    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 4\r\n";
+    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 4\r\nX-Camera-Window: " + String(slotCount) + "\r\n";
     esp_websocket_client_config_t config{};
     config.uri = secrets::CLOUD_URL;
     config.headers = authorization.c_str();
@@ -283,7 +291,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   if (current && slots[sendSlot].ready) {
     slots[sendSlot].ready = false;
     slots[sendSlot].received = 0;
-    sendSlot = (sendSlot + 1) % Slots;
+    sendSlot = (sendSlot + 1) % slotCount;
   }
   xSemaphoreGive(mutex);
   writeBigEndian(receipt + 27, wallTimeMs(), 8);
