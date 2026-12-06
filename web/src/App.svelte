@@ -3,6 +3,7 @@
   // the pixel math, while the ESP32 owns SPI delivery and receipt verification.
   import { onMount } from 'svelte';
   import LiveVideo from './LiveVideo.svelte';
+  import CameraStream from './CameraStream.svelte';
   import PhotoCamera from './PhotoCamera.svelte';
   import TransferTiming from './TransferTiming.svelte';
   import { connectCloudCamera } from './cloudCamera.js';
@@ -262,7 +263,7 @@
   <section class="intro">
     <p class="eyebrow">ESP32 ANIMAL CLASSIFIER</p>
     <h1>Animal classifier</h1>
-    <p>Upload a photo or send live video to the FPGA.</p>
+    <p>Upload a photo or send live video to the FPGA{hosted ? ', or watch the FPGA board\'s camera' : ''}.</p>
   </section>
 
   <fieldset class="input-modes" disabled={busy}>
@@ -270,13 +271,16 @@
     <div class="animals">
       <label class:chosen={inputMode === 'photo'}><input type="radio" name="input-mode" value="photo" bind:group={inputMode} />Picture mode</label>
       <label class:chosen={inputMode === 'video'}><input type="radio" name="input-mode" value="video" bind:group={inputMode} />Video mode</label>
+      {#if hosted}<label class:chosen={inputMode === 'watch'}><input type="radio" name="input-mode" value="watch" bind:group={inputMode} />Watch FPGA camera</label>{/if}
     </div>
   </fieldset>
-  {#if requiresAccessKey}
+  {#if requiresAccessKey && inputMode !== 'watch'}
     <label>Camera access key <input type="password" autocomplete="off" bind:value={accessKey} /></label>
   {/if}
 
-  {#if inputMode === 'video'}
+  {#if inputMode === 'watch'}
+    <CameraStream />
+  {:else if inputMode === 'video'}
     <LiveVideo {hosted} {requiresAccessKey} {accessKey} />
   {:else}
   <div class="workspace">

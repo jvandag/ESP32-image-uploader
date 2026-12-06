@@ -165,56 +165,154 @@ bool SpiLink::waitUser(uint16_t mask, uint16_t value, uint32_t timeout) {
 }
 
 bool SpiLink::readReplies() {
-  // Eight reads of at most 256 bytes bound the work per call, even if the FPGA
-  // continuously generates text. Partial lines remain in line_ for next time.
+  // Eight reads bound the work per call, even if the FPGA continuously
+  // generates output. Partial lines and frames continue next time.
   for (int batch = 0; available_ && batch < 8; ++batch) {
-    const size_t want = std::min<size_t>(available_, 256);
-    if (!exchange(2, 0, nullptr, want)) return false;
-    // This READ's header is a fresh snapshot. Only min(TX_AVAIL, want) bytes
-    // are real; extra clocked bytes would be filler and must not be parsed.
-    const size_t got = std::min<size_t>(available_, want);
+    if (!exchange(2, 0, nullptr, 1024)) return false;
+    // This READ's header is a fresh snapshot: only min(TX_AVAIL, 1024) bytes
+    // are real; the rest is filler (the FPGA does not remove those bytes).
+    const size_t got = std::min<size_t>(available_, 1024);
     available_ -= static_cast<uint16_t>(got);
-    for (size_t i = 0; i < got; ++i) {
-      const char c = rx_[kHeader + i];
-      if (c == '\n') {
-        Serial.println(line_);
-        unsigned int index = 0, count = 0, crc = 0;
-        // Match both the delivery receipt and prediction to this frame's ID.
-        if (sscanf(line_.c_str(), "IMAGE %u %u bytes crc32=%x", &index, &count, &crc) == 3 && index == activeIndex_) {
-          receipt_ = true;
-          receiptValid_ = count == expectedBytes_ && crc == expectedCrc_;
-        }
-        char label[16];
-        unsigned int first = 0, second = 0;
-        if (sscanf(line_.c_str(), "TIMING %u %u %u", &index, &first, &second) == 3 && index == activeIndex_) {
-          processingMs10_ = first;
-          classificationMs10_ = second;
-        }
-        if (sscanf(line_.c_str(), "LCD %u %u %u", &index, &first, &second) == 3 && index == activeIndex_) lcdMs10_ = first;
-        if (sscanf(line_.c_str(), "CLASS %u %15s", &index, label) == 2 && index == activeIndex_) {
-          for (const char* name : {"bird", "cat", "dog", "horse"}) {
-            if (strcmp(label, name) == 0) {
-              classification_ = name;
-              classificationReceived_ = true;
-              break;
-            }
-          }
-          if (strcmp(label, "unavailable") == 0) classificationReceived_ = true;
-        }
-        if ((sscanf(line_.c_str(), "JPEG ERROR %u", &index) == 1 ||
-             sscanf(line_.c_str(), "VIDEO ERROR %u", &index) == 1) && index == activeIndex_) {
-          frameRejected_ = true;
-        }
-        line_ = "";
-      } else if (c != '\r') {
-        // Accept CRLF or LF line endings. Reset oversized lines instead of
-        // allowing an unexpected peer response to grow a String indefinitely.
-        if (line_.length() < 255) line_ += c;
-        else line_ = "";
-      }
-    }
+    consume(rx_ + kHeader, got);
   }
   return true;
+}
+
+void SpiLink::consume(const uint8_t* data, size_t size) {
+  // A frame the FPGA gave up on (it drops one when nothing is read for 2 s)
+  // would otherwise swallow the text after it.
+  if (binLeft_ && millis() - binLast_ > 3000) binLeft_ = 0, binDst_ = nullptr;
+  size_t i = 0;
+  while (i < size) {
+    if (binLeft_) {
+      const size_t n = std::min(binLeft_, size - i);
+      if (binDst_) memcpy(binDst_ + binGot_, data + i, n);
+      binGot_ += n; binLeft_ -= n; i += n;
+      binLast_ = millis();
+      if (!binLeft_ && binDst_) {
+        doneFrame_ = binDst_;
+        doneSeq_ = binSeq_;
+        memcpy(doneLabel_, binLabel_, sizeof(doneLabel_));
+        binDst_ = nullptr;
+      }
+      continue;
+    }
+    const char c = static_cast<char>(data[i++]);
+    if (c == '\n') {
+      handleLine();
+      line_ = "";
+    } else if (c != '\r') {
+      // Accept CRLF or LF line endings. Reset oversized lines instead of
+      // allowing an unexpected peer response to grow a String indefinitely.
+      if (line_.length() < 255) line_ += c;
+      else line_ = "";
+    }
+  }
+}
+
+void SpiLink::handleLine() {
+  // A camera frame header (searched, not matched at the start: after a
+  // dropped frame the line can begin with leftover bytes).
+  if (const char* frame = strstr(line_.c_str(), "CAMFRAME ")) {
+    unsigned int seq = 0, bytes = 0;
+    char label[8] = "";
+    if (sscanf(frame, "CAMFRAME %u %u %7s", &seq, &bytes, label) == 3 && bytes == kCameraFrameBytes) {
+      binLeft_ = bytes;
+      binGot_ = 0;
+      binLast_ = millis();
+      binSeq_ = seq;
+      memcpy(binLabel_, label, sizeof(binLabel_));
+      binDst_ = doneFrame_ ? nullptr : sink_;    // one complete frame at a time
+      if (binDst_) sink_ = nullptr;
+    }
+    return;
+  }
+  Serial.println(line_);
+  unsigned int index = 0, count = 0, crc = 0;
+  // Match both the delivery receipt and prediction to this frame's ID.
+  if (sscanf(line_.c_str(), "IMAGE %u %u bytes crc32=%x", &index, &count, &crc) == 3 && index == activeIndex_) {
+    receipt_ = true;
+    receiptValid_ = count == expectedBytes_ && crc == expectedCrc_;
+  }
+  char label[16];
+  unsigned int first = 0, second = 0;
+  if (sscanf(line_.c_str(), "TIMING %u %u %u", &index, &first, &second) == 3 && index == activeIndex_) {
+    processingMs10_ = first;
+    classificationMs10_ = second;
+  }
+  if (sscanf(line_.c_str(), "LCD %u %u %u", &index, &first, &second) == 3 && index == activeIndex_) lcdMs10_ = first;
+  if (sscanf(line_.c_str(), "CLASS %u %15s", &index, label) == 2 && index == activeIndex_) {
+    for (const char* name : {"bird", "cat", "dog", "horse"}) {
+      if (strcmp(label, name) == 0) {
+        classification_ = name;
+        classificationReceived_ = true;
+        break;
+      }
+    }
+    if (strcmp(label, "unavailable") == 0) classificationReceived_ = true;
+  }
+  if ((sscanf(line_.c_str(), "JPEG ERROR %u", &index) == 1 ||
+       sscanf(line_.c_str(), "VIDEO ERROR %u", &index) == 1) && index == activeIndex_) {
+    frameRejected_ = true;
+  }
+}
+
+bool SpiLink::pumpFrames(uint32_t timeoutMs) {
+  const uint32_t start = millis();
+  while (!doneFrame_ && millis() - start < timeoutMs) {
+    if (!available_) {
+      // Nothing known to be waiting: cheap status polls until there is.
+      if (!exchange(0)) return false;
+      if (!available_) { delayMicroseconds(200); continue; }
+    }
+    if (!exchange(2, 0, nullptr, 1024)) return false;
+    const size_t got = std::min<size_t>(available_, 1024);
+    available_ -= static_cast<uint16_t>(got);
+    consume(rx_ + kHeader, got);
+  }
+  return doneFrame_ != nullptr;
+}
+
+uint8_t* SpiLink::takeFrame(uint32_t& seq, char* label, size_t labelSize) {
+  uint8_t* frame = doneFrame_;
+  if (!frame) return nullptr;
+  seq = doneSeq_;
+  snprintf(label, labelSize, "%s", doneLabel_);
+  doneFrame_ = nullptr;
+  return frame;
+}
+
+bool SpiLink::readBench(uint8_t* dst, size_t bytes, uint32_t& us, uint32_t& reads, uint32_t& bad) {
+  us = reads = bad = 0;
+  if (bytes == 0 || bytes > 0xFFFFFF) return false;
+  // Clear queued text first: the test bytes must be the first thing in the TX FIFO.
+  for (int i = 0; i < 20 && exchange(0) && available_; ++i) readReplies();
+  if (!exchange(4, 0x03000000u | static_cast<uint32_t>(bytes))) return false;
+  size_t got = 0;
+  uint32_t last = millis();
+  const uint32_t start = micros();
+  while (got < bytes) {
+    // Never clock past the test block: the TXTEST text line follows it.
+    const size_t want = std::min<size_t>(1024, bytes - got);
+    if (!exchange(2, 0, nullptr, want)) return false;
+    ++reads;
+    // Only the TX_AVAIL captured in this READ's own header is real data.
+    const size_t n = std::min<size_t>(available_, want);
+    if (n) {
+      memcpy(dst + got, rx_ + kHeader, n);
+      got += n;
+      last = millis();
+    } else if (millis() - last > 2000) {
+      break;
+    }
+  }
+  us = micros() - start;
+  for (size_t i = 0; i < got; ++i)
+    if (dst[i] != static_cast<uint8_t>((i * 7u) ^ (i >> 9))) ++bad;
+  bad += static_cast<uint32_t>(bytes - got);
+  available_ = 0;
+  drain();     // the TXTEST line
+  return got == bytes;
 }
 
 // Idle polling failures are harmless here: a later upload will return an
@@ -337,7 +435,7 @@ bool SpiLink::sendFrame(const uint8_t* data, size_t size, uint8_t depth, uint8_t
   const bool video = (jpeg || depth == 16) && animal == kVideoLabel;
   if (video && !(user_ & kStatusVideo)) {
     videoFailure_ = VideoFailure::Unsupported;
-    error = "Run the current ddr2_test application on the FPGA to use browser video.";
+    error = "The FPGA is not accepting browser video. Run final_application with SW15 down (SW15 up is camera mode).";
     return false;
   }
   if (video && jpeg && (!(user_ & kStatusJpeg) || !(user_ & kStatusJpegVideo))) {

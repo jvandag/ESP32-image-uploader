@@ -11,8 +11,16 @@ const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends
 // Frames the device can hold at once. Protocol 4 firmware buffers several, so
 // the next frames upload while the FPGA is busy with the previous one; it
 // reports how many in X-Camera-Window (the first protocol 4 firmware had 3).
-const PROTOCOLS = ['3', '4'];
+const PROTOCOLS = ['3', '4', '5'];
 const MAX_WINDOW = 8;
+// Camera stream (protocol 5 firmware): anyone may watch the FPGA's camera.
+// The device sends JPEG frames ("CAM1" header) only while viewers are
+// connected; each goes to every viewer that has acknowledged its earlier
+// frames, so a slow viewer skips frames instead of piling them up.
+const MAX_VIEWERS = 20;
+const VIEWER_WINDOW = 2;
+const VIEWERS_PACKET = 7, CAMERA_STATUS = 0x53;
+const STREAM_HEADER = 12;
 function deviceWindow(headers) {
   if (headers.get('X-Camera-Protocol') === '3') return 1;
   const window = Number(headers.get('X-Camera-Window') ?? 3);
@@ -27,6 +35,17 @@ function validImage(message) {
   if (format === 0) return size >= 4 && size <= PIXELS * 3 && bytes[6] === 255 && bytes[7] === 216 &&
     bytes.at(-2) === 255 && bytes.at(-1) === 217;
   return (format === 16 || format === 24) && size === PIXELS * format / 8;
+}
+
+function cameraFrame(message) {
+  if (!(message instanceof ArrayBuffer) || message.byteLength < STREAM_HEADER + 4 || message.byteLength > 200000) return false;
+  const bytes = new Uint8Array(message);
+  return bytes[0] === 67 && bytes[1] === 65 && bytes[2] === 77 && bytes[3] === 49 &&   // "CAM1"
+    bytes[STREAM_HEADER] === 255 && bytes[STREAM_HEADER + 1] === 216;
+}
+
+function viewersPacket(count) {
+  return new Uint8Array([VIEWERS_PACKET, (count >> 8) & 255, count & 255]).buffer;
 }
 
 function leasePacket(action, id) {
@@ -50,12 +69,17 @@ export default {
       return Response.json({ requiresAccessKey: !publicCamera }, { headers: { 'Cache-Control': 'no-store' } });
     }
     const role = url.pathname === '/api/camera' ? 'phone' :
-      url.pathname === '/api/device' ? 'device' : null;
+      url.pathname === '/api/device' ? 'device' :
+      url.pathname === '/api/watch' ? 'viewer' : null;
     if (!role) return new Response('Not found', { status: 404 });
     if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('WebSocket required', { status: 426 });
     }
-    if (role === 'phone') {
+    if (role === 'viewer') {
+      const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+      const origin = `${local && url.protocol === 'http:' ? 'http:' : 'https:'}//${url.host}`;
+      if (request.headers.get('Origin') !== origin) return new Response('Forbidden', { status: 403 });
+    } else if (role === 'phone') {
       const protocols = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim());
       const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
       const origin = `${local && url.protocol === 'http:' ? 'http:' : 'https:'}//${url.host}`;
@@ -74,12 +98,40 @@ export default {
     }
     // Forward only the trusted role to the internal object. Each deployment pairs one device.
     return env.CAMERA.getByName('camera').fetch(`https://relay.internal/${role}`, {
-      headers: { Upgrade: 'websocket', 'X-Camera-Window': String(role === 'device' ? deviceWindow(request.headers) : 1) },
+      headers: {
+        Upgrade: 'websocket',
+        'X-Camera-Window': String(role === 'device' ? deviceWindow(request.headers) : 1),
+        'X-Camera-Protocol': role === 'device' ? request.headers.get('X-Camera-Protocol') : '',
+      },
     });
   },
 };
 
 export class CameraRelay extends DurableObject {
+  // Frames each viewer has not acknowledged yet, by connection (memory only:
+  // after a restart every viewer starts again at 0).
+  inflight = new Map();
+
+  viewers(except) {
+    return this.ctx.getWebSockets('viewer').filter(socket => socket !== except && socket.readyState === WebSocket.OPEN);
+  }
+
+  // Tell the device and every viewer how many are watching, and whether the camera is on.
+  viewersChanged(except) {
+    const viewers = this.viewers(except);
+    const device = this.socket('device');
+    const state = device?.deserializeAttachment();
+    if (state?.protocol >= 5) device.send(viewersPacket(viewers.length));
+    const status = JSON.stringify({ viewers: viewers.length, camera: this.cameraState(state) });
+    for (const viewer of viewers) viewer.send(status);
+  }
+
+  cameraState(deviceState) {
+    if (!deviceState) return 'offline';           // ESP32 not connected
+    if (!(deviceState.protocol >= 5)) return 'unsupported';
+    return deviceState.camera ? 'live' : 'off';   // FPGA in camera mode with SW13 down, or not
+  }
+
   socket(role) {
     return this.ctx.getWebSockets(role).find(socket => socket.readyState === WebSocket.OPEN &&
       (role === 'device' || socket.deserializeAttachment()?.leaseId));
@@ -113,14 +165,29 @@ export class CameraRelay extends DurableObject {
     const headers = role === 'phone' ? { 'Sec-WebSocket-Protocol': PROTOCOL } : {};
     this.ctx.acceptWebSocket(server, [role]);
     const state = { role, connection: crypto.randomUUID(), pending: [] };
-    if (role === 'device') state.window = Number(request.headers.get('X-Camera-Window')) || 1;
+    if (role === 'device') {
+      state.window = Number(request.headers.get('X-Camera-Window')) || 1;
+      state.protocol = Number(request.headers.get('X-Camera-Protocol')) || 4;
+      state.camera = false;
+    }
     server.serializeAttachment(state);
+
+    if (role === 'viewer') {
+      if (this.viewers(server).length >= MAX_VIEWERS) {
+        server.send(JSON.stringify({ error: `Too many viewers (${MAX_VIEWERS}). Try again later.` }));
+        server.close(1013, 'Too many viewers');
+      } else {
+        this.viewersChanged();
+      }
+      return new Response(null, { status: 101, webSocket: client });
+    }
 
     const others = this.ctx.getWebSockets(role).filter(socket => socket !== server && socket.readyState === WebSocket.OPEN);
     if (role === 'device') {
       for (const old of others) old.close(1012, 'ESP32 reconnected');
       const phone = this.socket('phone');
       if (phone) this.stopPhone(phone, 'ESP32 reconnected. Start video again.', 1012);
+      this.viewersChanged();
     } else {
       for (const phone of others) {
         const session = phone.deserializeAttachment();
@@ -148,6 +215,10 @@ export class CameraRelay extends DurableObject {
 
   async webSocketMessage(socket, message) {
     const sender = socket.deserializeAttachment();
+    if (sender?.role === 'viewer') {
+      if (message === 'ACK') this.inflight.set(sender.connection, Math.max(0, (this.inflight.get(sender.connection) ?? 0) - 1));
+      return;
+    }
     if (socket.readyState !== WebSocket.OPEN || socket !== this.socket(sender.role)) return;
     if (sender.role === 'phone') {
       if (!sender.granted || Date.now() >= sender.expiresAt) {
@@ -180,6 +251,21 @@ export class CameraRelay extends DurableObject {
       return;
     }
 
+    if (cameraFrame(message)) {
+      for (const viewer of this.viewers()) {
+        const id = viewer.deserializeAttachment().connection;
+        const waiting = this.inflight.get(id) ?? 0;
+        if (waiting >= VIEWER_WINDOW) continue;
+        this.inflight.set(id, waiting + 1);
+        viewer.send(message);
+      }
+      return;
+    }
+    if (message instanceof ArrayBuffer && message.byteLength === 4 && new Uint8Array(message)[0] === CAMERA_STATUS) {
+      socket.serializeAttachment({ ...sender, camera: new Uint8Array(message)[1] === 1 });
+      this.viewersChanged();
+      return;
+    }
     if (message instanceof ArrayBuffer && message.byteLength === 5) {
       const packet = new DataView(message);
       const action = packet.getUint8(0), leaseId = packet.getUint32(1);
@@ -223,7 +309,7 @@ export class CameraRelay extends DurableObject {
       : { id, ok: false, error: 'ESP32 could not deliver the frame. Check the FPGA and serial log.' };
     // Failed receipts reuse the classification byte. Older firmware sends 0xff.
     if (!result.ok && classification === 1) {
-      result.error = 'Run the current ddr2_test application on the FPGA to use browser video.';
+      result.error = 'The FPGA is not accepting browser video. Run final_application with SW15 down (SW15 up is camera mode).';
     } else if (!result.ok && classification === 2) {
       result.code = 'jpeg-video-unsupported';
       result.error = 'The FPGA supports RGB565 video only. Turn off JPEG compression.';
@@ -256,13 +342,21 @@ export class CameraRelay extends DurableObject {
   }
 
   webSocketClose(socket) {
-    const role = socket.deserializeAttachment()?.role;
+    const attachment = socket.deserializeAttachment();
+    const role = attachment?.role;
+    if (role === 'viewer') {
+      this.inflight.delete(attachment.connection);
+      if (socket.readyState === WebSocket.CLOSING) socket.close();
+      this.viewersChanged(socket);
+      return;
+    }
     if (role === 'phone') this.release(socket);
     // Explicitly finish the closing handshake on compatibility dates before automatic close replies.
     if (socket.readyState === WebSocket.CLOSING) socket.close();
     if (role === 'device' && !this.socket('device')) {
       const phone = this.socket('phone');
       if (phone) this.stopPhone(phone, 'ESP32 disconnected', 1013);
+      this.viewersChanged();
     }
   }
 

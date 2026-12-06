@@ -375,7 +375,32 @@ void setup() {
   server.begin();
 }
 
+#ifdef FPGA_READ_BENCH
+#include "esp_log.h"
+// Test build only (env esp32s3_readbench): every 4 s, read five 320x320 RGB565
+// frames' worth of test bytes from the FPGA and log the throughput (ESP_LOGE
+// reaches the USB console; Serial goes to UART0).
+static void readBench() {
+  static uint8_t* buffer = static_cast<uint8_t*>(ps_malloc(320 * 320 * 2));
+  static uint32_t lastRun = 0;
+  if (!buffer || !spiReady || millis() - lastRun < 4000) return;
+  lastRun = millis();
+  for (int pass = 0; pass < 5; ++pass) {
+    uint32_t us = 0, reads = 0, bad = 0;
+    const size_t bytes = 320 * 320 * 2;
+    const bool ok = fpgaLink.readBench(buffer, bytes, us, reads, bad);
+    ESP_LOGE("readbench", "%s: %u bytes in %.1f ms = %.0f KB/s (%.1f frames/s), %u READs (avg %.0f B), %u bad bytes",
+             ok ? "ok" : "FAILED", static_cast<unsigned>(bytes), us / 1000.0, us ? bytes * 1000.0 / us : 0.0,
+             us ? 1e6 / us : 0.0, static_cast<unsigned>(reads), reads ? static_cast<double>(bytes) / reads : 0.0,
+             static_cast<unsigned>(bad));
+  }
+}
+#endif
+
 void loop() {
+#ifdef FPGA_READ_BENCH
+  readBench();
+#endif
   // Services HTTP clients and runs all upload/route callbacks on this thread.
   server.handleClient();
   // WebServer parses the whole request synchronously. Any buffer left here

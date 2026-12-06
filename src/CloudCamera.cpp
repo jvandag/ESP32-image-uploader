@@ -9,8 +9,11 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_log.h>
 #include <esp_websocket_client.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
+#include <img_converters.h>
 #include <time.h>
 #include <sys/time.h>
 
@@ -48,6 +51,39 @@ uint8_t displayReceipt[8];
 uint32_t displayDeadline;
 String authorization;
 
+// Messages to the relay (lease replies, frame receipts, LCD timings), in order.
+// The WebSocket library holds its client lock while it reads a whole incoming
+// message, and with several frames in flight it is nearly always reading, so
+// the Arduino loop must not wait for that lock. It queues each message here
+// and sends only if the lock is free; otherwise the socket task sends it from
+// its data callback, where it already holds the (recursive) lock.
+struct Message { uint8_t size; uint8_t data[35]; };
+constexpr size_t OutboxSize = 16;
+Message outbox[OutboxSize];
+size_t outHead, outCount;
+bool outBusy;              // one task is sending outbox[outHead]
+bool incoming;             // a message is part-way in: the socket task holds the client lock
+uint32_t outGeneration;    // bumped when a session ends, so a late send is not popped twice
+
+// Camera stream to website viewers (relay protocol 5). The relay sends the
+// viewer count (3 bytes: 7, count high, count low); the device reports whether
+// the FPGA offers the camera (4 bytes: 'S', 0/1, 0, 0) and, while anyone
+// watches, sends frames: "CAM1", sequence (4), class (0-3, 0xFE none),
+// JPEG quality, 2 reserved, then the JPEG. Three stages run at once: the
+// Arduino loop reads a frame from the FPGA, encodeTask compresses the one
+// before, sendTask uploads the one before that.
+constexpr uint8_t ViewersPacket = 7, CameraStatusPacket = 'S';
+constexpr size_t StreamHeader = 12, JpegCapacity = 96 * 1024;
+constexpr uint8_t StreamQuality = 60;
+constexpr size_t StreamPsramNeeded = 3 * 1024 * 1024;
+struct RawFrame { uint8_t* data; uint32_t seq; uint8_t label; };
+struct JpegFrame { uint8_t* data; size_t size; };
+QueueHandle_t rawFree, rawFull, jpegFree, jpegFull;
+SemaphoreHandle_t clientMutex;   // client may be used by sendTask: destroy only under it
+bool streamReady;
+uint16_t viewers;                // under mutex
+int reportedCamera = -1;         // under mutex; -1: not reported on this connection
+
 uint64_t wallTimeMs() {
   timeval now{};
   gettimeofday(&now, nullptr);
@@ -70,11 +106,56 @@ void clearSession() {
   leaseBytes = 0;
   leaseReply[0] = 0;
   displayLease = 0;
+  outHead = outCount = 0;
+  outBusy = false;
+  incoming = false;
+  ++outGeneration;
+  viewers = 0;
+  reportedCamera = -1;
+}
+
+// Call with the mutex held. False if the outbox is full.
+bool queueMessage(const uint8_t* data, size_t size) {
+  if (outCount == OutboxSize || size > sizeof(Message::data)) return false;
+  auto& message = outbox[(outHead + outCount++) % OutboxSize];
+  message.size = size;
+  memcpy(message.data, data, size);
+  return true;
+}
+
+// Send queued messages in order until one cannot be sent now. Call without
+// the mutex. wait bounds both the client lock and the socket write. The loop
+// leaves the work to the socket task while a message is arriving (the lock is
+// taken then).
+void flushOutbox(TickType_t wait, bool fromLoop) {
+  for (;;) {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    if (!outCount || outBusy || disconnected || !client || (fromLoop && incoming)) { xSemaphoreGive(mutex); return; }
+    const Message message = outbox[outHead];
+    const uint32_t generation = outGeneration;
+    outBusy = true;
+    xSemaphoreGive(mutex);
+    // A busy lock is expected here (the socket task then sends the message);
+    // keep the library from logging an error for each such attempt.
+    if (fromLoop) esp_log_level_set("WEBSOCKET_CLIENT", ESP_LOG_NONE);
+    const bool sent = esp_websocket_client_is_connected(client) &&
+      esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(message.data), message.size, wait) == message.size;
+    if (fromLoop) esp_log_level_set("WEBSOCKET_CLIENT", static_cast<esp_log_level_t>(CONFIG_LOG_DEFAULT_LEVEL));
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    if (generation == outGeneration) {
+      outBusy = false;
+      if (sent) { outHead = (outHead + 1) % OutboxSize; --outCount; }
+    }
+    xSemaphoreGive(mutex);
+    if (!sent) return;   // lock busy (the socket task will send it) or link lost
+  }
 }
 
 void disconnectClient() {
+  if (clientMutex) xSemaphoreTake(clientMutex, portMAX_DELAY);
   esp_websocket_client_destroy(client);
   client = nullptr;
+  if (clientMutex) xSemaphoreGive(clientMutex);
   // The socket task has finished, so only the Arduino loop can see this state.
   clearSession();
 }
@@ -116,7 +197,12 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
       part.data_len <= 0 || part.data_len > part.payload_len - part.payload_offset) return;
 
   xSemaphoreTake(mutex, portMAX_DELAY);
-  if (part.payload_len == static_cast<int>(sizeof(leasePacket))) {
+  incoming = part.payload_offset + part.data_len < part.payload_len;
+  if (part.payload_len == 3 && part.payload_offset == 0 && part.data_len == 3 &&
+      static_cast<const uint8_t*>(static_cast<const void*>(part.data_ptr))[0] == ViewersPacket) {
+    const auto* packet = reinterpret_cast<const uint8_t*>(part.data_ptr);
+    viewers = static_cast<uint16_t>((packet[1] << 8) | packet[2]);
+  } else if (part.payload_len == static_cast<int>(sizeof(leasePacket))) {
     receiveLease(part);
   } else if (part.payload_len >= static_cast<int>(HeaderBytes) && part.payload_len <= static_cast<int>(MaxFrameBytes) &&
              activeLease && !slots[fillSlot].ready) {
@@ -134,11 +220,137 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
     }
   }
   xSemaphoreGive(mutex);
+  // This task holds the client lock here: send what the loop has queued.
+  flushOutbox(pdMS_TO_TICKS(1000), false);
 }
 
+// Queue a message for the relay and try to send it now. False if the outbox
+// overflowed (the relay then cannot be kept in step, so reconnect).
 bool sendReceipt(const uint8_t* receipt, size_t size) {
-  return esp_websocket_client_is_connected(client) &&
-    esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(receipt), size, pdMS_TO_TICKS(1000)) == static_cast<int>(size);
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const bool queued = queueMessage(receipt, size);
+  xSemaphoreGive(mutex);
+  flushOutbox(pdMS_TO_TICKS(5), true);
+  return queued;
+}
+
+#if CLOUD_VIDEO_STATS
+// Diagnostic build only: per-frame time split, printed on the USB console.
+struct { uint32_t frames, fpgaUs, receiptUs, fpgaMax, receiptMax; } stats;
+void addStats(uint32_t fpgaUs, uint32_t receiptUs) {
+  stats.frames++; stats.fpgaUs += fpgaUs; stats.receiptUs += receiptUs;
+  stats.fpgaMax = max(stats.fpgaMax, fpgaUs); stats.receiptMax = max(stats.receiptMax, receiptUs);
+  if (stats.frames < 30) return;
+  ESP_LOGE("cloud", "stats: FPGA send %u us avg (max %u), receipt send %u us avg (max %u)",
+           unsigned(stats.fpgaUs / 30), unsigned(stats.fpgaMax), unsigned(stats.receiptUs / 30), unsigned(stats.receiptMax));
+  stats = {};
+}
+#endif
+
+struct JpegSink { uint8_t* data; size_t size; bool overflow; };
+size_t jpegWrite(void* arg, size_t index, const void* data, size_t len) {
+  auto* sink = static_cast<JpegSink*>(arg);
+  if (StreamHeader + index + len > JpegCapacity) { sink->overflow = true; return 0; }
+  memcpy(sink->data + StreamHeader + index, data, len);
+  sink->size = max(sink->size, index + len);
+  return len;
+}
+
+void encodeTask(void*) {
+  for (;;) {
+    RawFrame raw;
+    uint8_t* out;
+    xQueueReceive(rawFull, &raw, portMAX_DELAY);
+    xQueueReceive(jpegFree, &out, portMAX_DELAY);
+    JpegSink sink{out, 0, false};
+    const bool ok = fmt2jpg_cb(raw.data, SpiLink::kCameraFrameBytes, 320, 320, PIXFORMAT_RGB565, StreamQuality,
+                               jpegWrite, &sink) && !sink.overflow && sink.size > 4;
+    xQueueSend(rawFree, &raw.data, portMAX_DELAY);
+    if (!ok) { xQueueSend(jpegFree, &out, portMAX_DELAY); continue; }
+    memcpy(out, "CAM1", 4);
+    writeBigEndian(out + 4, raw.seq, 4);
+    out[8] = raw.label;
+    out[9] = StreamQuality;
+    out[10] = out[11] = 0;
+    const JpegFrame frame{out, StreamHeader + sink.size};
+    xQueueSend(jpegFull, &frame, portMAX_DELAY);
+  }
+}
+
+void sendTask(void*) {
+  for (;;) {
+    JpegFrame frame;
+    xQueueReceive(jpegFull, &frame, portMAX_DELAY);
+    xSemaphoreTake(clientMutex, portMAX_DELAY);
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    const bool wanted = client && !disconnected && viewers;
+    xSemaphoreGive(mutex);
+    if (wanted && esp_websocket_client_is_connected(client)) {
+      esp_websocket_client_send_bin(client, reinterpret_cast<const char*>(frame.data), frame.size, pdMS_TO_TICKS(2000));
+    }
+    xSemaphoreGive(clientMutex);
+    xQueueSend(jpegFree, &frame.data, portMAX_DELAY);
+  }
+}
+
+void startStream() {
+  if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < StreamPsramNeeded) return;
+  clientMutex = xSemaphoreCreateMutex();
+  rawFree = xQueueCreate(2, sizeof(uint8_t*));
+  rawFull = xQueueCreate(2, sizeof(RawFrame));
+  jpegFree = xQueueCreate(2, sizeof(uint8_t*));
+  jpegFull = xQueueCreate(2, sizeof(JpegFrame));
+  if (!clientMutex || !rawFree || !rawFull || !jpegFree || !jpegFull) return;
+  for (int i = 0; i < 2; ++i) {
+    uint8_t* raw = static_cast<uint8_t*>(heap_caps_malloc(SpiLink::kCameraFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    uint8_t* jpeg = static_cast<uint8_t*>(heap_caps_malloc(JpegCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!raw || !jpeg) return;
+    xQueueSend(rawFree, &raw, 0);
+    xQueueSend(jpegFree, &jpeg, 0);
+  }
+  if (xTaskCreatePinnedToCore(encodeTask, "camEncode", 8192, nullptr, 2, nullptr, 0) != pdPASS ||
+      xTaskCreatePinnedToCore(sendTask, "camSend", 6144, nullptr, 3, nullptr, 0) != pdPASS) return;
+  streamReady = true;
+}
+
+uint8_t streamLabel(const char* label) {
+  constexpr const char* names[] = {"bird", "cat", "dog", "horse"};
+  for (uint8_t index = 0; index < 4; ++index) if (strcmp(label, names[index]) == 0) return index;
+  return 0xfe;
+}
+
+// Arduino loop: tell the relay whether the camera is on offer, and while
+// anyone watches, keep the FPGA sending frames and hand them to encodeTask.
+void serviceStream(SpiLink& link, bool spiReady) {
+  if (!streamReady || !spiReady) return;
+  const bool allowed = link.cameraStreamAllowed();      // from the latest status poll
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const bool report = !disconnected && reportedCamera != static_cast<int>(allowed);
+  if (report) {
+    const uint8_t packet[4] = {CameraStatusPacket, static_cast<uint8_t>(allowed), 0, 0};
+    if (queueMessage(packet, sizeof(packet))) reportedCamera = allowed;
+  }
+  const bool watching = !disconnected && viewers;
+  xSemaphoreGive(mutex);
+  if (report) flushOutbox(pdMS_TO_TICKS(5), true);
+  if (!watching || !allowed) return;
+
+  static uint32_t lastRequest;
+  if (!lastRequest || millis() - lastRequest > 500) {
+    link.requestCameraFrames();
+    lastRequest = millis() | 1;
+  }
+  if (!link.frameSink()) {
+    uint8_t* buffer;
+    if (xQueueReceive(rawFree, &buffer, 0) == pdTRUE) link.setFrameSink(buffer);
+  }
+  link.pumpFrames(120);
+  uint32_t seq;
+  char label[8];
+  if (uint8_t* frame = link.takeFrame(seq, label, sizeof(label))) {
+    const RawFrame raw{frame, seq, streamLabel(label)};
+    xQueueSend(rawFull, &raw, 0);     // two buffers, two queue places: never full
+  }
 }
 
 uint8_t classId(const char* classification) {
@@ -161,6 +373,7 @@ void startCloudCamera() {
   // Require an accurate clock before attempting TLS certificate validation.
   configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
   mutex = xSemaphoreCreateMutex();
+  if (mutex) startStream();
   slotCount = 0;
   while (mutex && slotCount < MaxSlots &&
          (slotCount == 0 || heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= MaxFrameBytes + PsramReserve)) {
@@ -192,7 +405,8 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     if (WiFi.status() != WL_CONNECTED || time(nullptr) < 1735689600) return;
     if (nextAttempt && static_cast<int32_t>(millis() - nextAttempt) < 0) return;
     nextAttempt = millis() + 10000;
-    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: 4\r\nX-Camera-Window: " + String(slotCount) + "\r\n";
+    authorization = String("Authorization: Bearer ") + secrets::CLOUD_DEVICE_TOKEN + "\r\nX-Camera-Protocol: " +
+                    (streamReady ? "5" : "4") + "\r\nX-Camera-Window: " + String(slotCount) + "\r\n";
     esp_websocket_client_config_t config{};
     config.uri = secrets::CLOUD_URL;
     config.headers = authorization.c_str();
@@ -201,14 +415,17 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     config.task_stack = 6144;
     config.disable_auto_reconnect = true;
     disconnected = false;
-    client = esp_websocket_client_init(&config);
-    if (!client) return;
-    if (esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, onSocketEvent, nullptr) != ESP_OK ||
-        esp_websocket_client_start(client) != ESP_OK) {
-      esp_websocket_client_destroy(client);
-      client = nullptr;
+    auto* created = esp_websocket_client_init(&config);
+    if (!created) return;
+    if (esp_websocket_register_events(created, WEBSOCKET_EVENT_ANY, onSocketEvent, nullptr) != ESP_OK ||
+        esp_websocket_client_start(created) != ESP_OK) {
+      esp_websocket_client_destroy(created);
       Serial.println("[cloud] Could not start the WebSocket client.");
+      return;
     }
+    if (clientMutex) xSemaphoreTake(clientMutex, portMAX_DELAY);
+    client = created;
+    if (clientMutex) xSemaphoreGive(clientMutex);
     return;
   }
 
@@ -220,6 +437,10 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     nextAttempt = millis() + 2000;
     return;
   }
+  xSemaphoreGive(mutex);
+  flushOutbox(pdMS_TO_TICKS(5), true);   // anything the socket task has not sent yet
+  serviceStream(link, spiReady);
+  xSemaphoreTake(mutex, portMAX_DELAY);
   if (leaseReply[0]) {
     memcpy(receipt, leaseReply, sizeof(leaseReply));
     leaseReply[0] = 0;
@@ -265,6 +486,7 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
     pixels[0] == 255 && pixels[1] == 216 && pixels[size - 2] == 255 && pixels[size - 1] == 217;
   const bool validRaw = (format == 16 || format == 24) && size == Pixels * format / 8;
   const bool canSend = spiReady && validAnimal && (validJpeg || validRaw);
+  [[maybe_unused]] const uint32_t fpgaStart = micros();
   const bool ok = canSend && (validJpeg
     ? link.sendJpeg(pixels, size, animal, error, payloadUs)
     : link.sendImage(pixels, size, format, animal, error, payloadUs));
@@ -295,7 +517,12 @@ void serviceCloudCamera(SpiLink& link, bool spiReady) {
   }
   xSemaphoreGive(mutex);
   writeBigEndian(receipt + 27, wallTimeMs(), 8);
-  if (current && !sendReceipt(receipt, sizeof(receipt))) {
+  [[maybe_unused]] const uint32_t receiptStart = micros();
+  const bool sent = !current || sendReceipt(receipt, sizeof(receipt));
+#if CLOUD_VIDEO_STATS
+  addStats(receiptStart - fpgaStart, micros() - receiptStart);
+#endif
+  if (!sent) {
     // Close the failed session so the relay can release the in-flight frame.
     disconnectClient();
     nextAttempt = millis() + 2000;

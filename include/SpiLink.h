@@ -64,8 +64,29 @@ class SpiLink {
                 uint32_t& payloadUs);
   // Supply clocks to pending replies and log text, including late CNN results.
   void drain();
+  // FPGA -> ESP32 throughput test: asks the FPGA app (mailbox 0x03) for `bytes`
+  // test-pattern bytes and reads them into dst (single-line READs, 1 KB each).
+  // us: read time, reads: READ transactions, bad: bytes not matching the pattern.
+  bool readBench(uint8_t* dst, size_t bytes, uint32_t& us, uint32_t& reads, uint32_t& bad);
   // Quad data lines configured (the FPGA decides per image whether to use them).
   bool quadCapable() const { return quad_ != nullptr; }
+
+  // Camera stream (website viewers). The FPGA sends "CAMFRAME <seq> <bytes>
+  // <class>" lines, each followed by a 320x320 RGB565 frame (high byte first),
+  // while it gets requestCameraFrames() at least every 2 s in camera mode.
+  static constexpr size_t kCameraFrameBytes = 320 * 320 * 2;
+  // Camera mode with streaming allowed (SW13 down), from the last status word.
+  bool cameraStreamAllowed() const { return (user_ & 0x0001) && !(user_ & 0x0080) && (user_ & 0x0100); }
+  bool requestCameraFrames() { return exchange(4, 0x04000000u); }
+  // Where the next frame goes (kCameraFrameBytes); nullptr: frames are read
+  // and dropped. Taken by the next CAMFRAME line.
+  void setFrameSink(uint8_t* buffer) { sink_ = buffer; }
+  uint8_t* frameSink() const { return sink_; }
+  // Read until a frame has arrived in the sink or timeoutMs passes.
+  bool pumpFrames(uint32_t timeoutMs);
+  // A frame arrived: its buffer (the old sink), sequence number and class
+  // ("bird".."horse", "none"). Clear it with takeFrame().
+  uint8_t* takeFrame(uint32_t& seq, char* label, size_t labelSize);
  private:
   // One complete CS-low header+payload transaction. command bits are WRITE=1,
   // READ=2, MAILBOX=4; zero is a header-only status poll. Updates cached status.
@@ -81,6 +102,17 @@ class SpiLink {
   bool waitUser(uint16_t mask, uint16_t value, uint32_t timeout);
   // Read bounded portions of the peer TX FIFO; assemble lines across reads.
   bool readReplies();
+  // Everything read from the TX FIFO goes through here: text lines, and the
+  // binary camera frame after each CAMFRAME line.
+  void consume(const uint8_t* data, size_t size);
+  void handleLine();
+  uint8_t* sink_ = nullptr;        // buffer for the next camera frame
+  uint8_t* binDst_ = nullptr;      // frame being read (nullptr: dropping it)
+  size_t binLeft_ = 0, binGot_ = 0;
+  uint32_t binLast_ = 0;           // millis() of the last frame byte
+  uint8_t* doneFrame_ = nullptr;   // complete frame not taken yet
+  uint32_t doneSeq_ = 0, binSeq_ = 0;
+  char doneLabel_[8] = "", binLabel_[8] = "";
   // Chip select: by the SPI peripheral (single-line build), or by software
   // when a second (quad) device shares the bus and the CS pin.
   void csLow();
