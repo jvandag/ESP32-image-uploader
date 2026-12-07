@@ -332,8 +332,11 @@ void connectNetwork() {
 void setup() {
   Serial.begin(115200);
 #if ARDUINO_USB_CDC_ON_BOOT
-  // USB console: never wait for a host that is not reading (keeps the video loop fast).
-  Serial.setTxTimeoutMs(0);
+  // USB console: never wait for a host that is not reading. 1 ms, not 0: in
+  // Arduino 2.0.17 HWCDC::write() a timeout of 0 wraps its retry counter, so
+  // with no reader each print blocked until one appeared (this stalled the
+  // cloud video). With 1 ms the port is marked disconnected after one try.
+  Serial.setTxTimeoutMs(1);
 #endif
   filesystemReady = LittleFS.begin(false);
   // false above forbids automatic formatting if mounting fails. The remedy is

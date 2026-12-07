@@ -29,6 +29,9 @@ constexpr uint8_t kCmdQuadRead = 0x82;
 constexpr size_t kQuadReadChunk = 1025;
 constexpr uint16_t kStatusQuad = 0x0010, kStatusJpeg = 0x0020, kStatusVideo = 0x0040;
 constexpr uint16_t kStatusPipeline = 0x0080;
+// STATUS_IMAGE: the FPGA is in the middle of a frame. Calibration probes
+// then would set its FRAG flag and fail that frame.
+constexpr uint16_t kStatusImage = 0x0004;
 constexpr uint16_t kStatusJpegVideo = 0x0002;
 constexpr uint8_t kVideoDepth = 0x80, kJpegSelector = 0x4A;
 constexpr bool kQuadPins = (FPGA_PIN_IO2 >= 0) && (FPGA_PIN_IO3 >= 0);
@@ -191,7 +194,7 @@ bool SpiLink::readReplies() {
 }
 
 void SpiLink::maybeCalibrateQuadRead() {
-  if (!quad_ || !(user_ & kStatusQuad)) return;
+  if (!quad_ || !(user_ & kStatusQuad) || (user_ & kStatusImage)) return;
   if (qreadTried_ && (qreadDummy_ || static_cast<int32_t>(millis() - qreadRetryAt_) < 0)) return;
   calibrateQuadRead();
   if (!qreadDummy_) qreadRetryAt_ = millis() + 10000;

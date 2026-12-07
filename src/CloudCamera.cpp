@@ -435,6 +435,14 @@ uint8_t classId(const char* classification) {
 }
 }
 
+// ESP-IDF build: the TLS transport (components/tcp_transport) calls this from
+// the WebSocket task while it waits for the rest of a TLS record, holding the
+// client lock. Send the queued receipts then: the relay may be waiting for
+// them before it sends more (otherwise both sides wait).
+extern "C" void transport_ssl_wait_hook() {
+  if (mutex && client) flushOutbox(pdMS_TO_TICKS(1000), false);
+}
+
 void startCloudCamera() {
   if (strncmp(secrets::CLOUD_URL, "wss://", 6) != 0 || strlen(secrets::CLOUD_DEVICE_TOKEN) != 64 ||
       !strlen(secrets::CLOUD_ROOT_CA)) {
