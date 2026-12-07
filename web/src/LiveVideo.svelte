@@ -6,6 +6,8 @@
   import { connectCloudCamera } from './cloudCamera.js';
 
   const FPS_WINDOW_FRAMES = 30;
+  // Frames kept in flight by the send clock (browser -> relay -> ESP32 queue -> FPGA).
+  const PACE_IN_FLIGHT = 5;
 
   let { hosted = false, requiresAccessKey = null, accessKey = '' } = $props();
 
@@ -141,10 +143,34 @@
       const maxInFlight = sendCloud?.window ?? 1;
       let inFlight = 0, capturing = false, waitingForFrame = false;
 
+      // Send on a clock, not whenever a place frees up (that sends in bursts,
+      // and the FPGA shows the frames as unevenly as they were taken). The
+      // interval is the average receipt interval, times a scale steered by the
+      // frames in flight toward PACE_IN_FLIGHT: enough to keep the ESP32's
+      // queue from running dry, few enough not to add delay. Captures still
+      // fall on camera frames: the nearest one to each tick.
+      const paceInFlight = Math.min(PACE_IN_FLIGHT, maxInFlight);
+      const receipts = [];
+      let paceScale = 1, nextSendAt = 0, lastCameraFrameAt = 0, cameraFrameMs = 1000 / 30;
+      function paceMs() {
+        if (maxInFlight <= 1 || receipts.length < 4) return 0;
+        return (receipts.at(-1) - receipts[0]) / (receipts.length - 1) * paceScale;
+      }
+      function paceReceipt(now) {
+        if (receipts.length && now - receipts.at(-1) > 1000) receipts.length = 0;   // a pause
+        receipts.push(now);
+        if (receipts.length > 16) receipts.shift();
+        paceScale = Math.min(1.5, Math.max(0.7, paceScale * (1 + 0.02 * (inFlight - paceInFlight))));
+      }
+
       function nextFrame() {
         if (waitingForFrame) return;
         waitingForFrame = true;
-        const run = () => { waitingForFrame = false; cancelPendingFrame = undefined; void sendFrame(); };
+        const run = now => {
+          if (lastCameraFrameAt && now - lastCameraFrameAt < 200) cameraFrameMs += (now - lastCameraFrameAt - cameraFrameMs) / 8;
+          lastCameraFrameAt = now;
+          waitingForFrame = false; cancelPendingFrame = undefined; void sendFrame();
+        };
         if (video.requestVideoFrameCallback) {
           const preview = video;
           const callback = preview.requestVideoFrameCallback(run);
@@ -159,6 +185,12 @@
         if (signal.aborted || capturing || inFlight >= maxInFlight) return;
         if (Date.now() >= expiresAt) { expireSession(); return; }
         if (video.readyState < 2 || video.currentTime === lastFrameTime) { nextFrame(); return; }
+        const interval = paceMs();
+        const now = performance.now();
+        // Not due yet: wait for a later camera frame (due within half a camera frame counts).
+        if (interval && now < nextSendAt - cameraFrameMs / 2) { nextFrame(); return; }
+        // Late by more than a whole interval (a stall): the clock starts again here.
+        nextSendAt = (interval && now - nextSendAt < interval ? nextSendAt : now) + interval;
         lastFrameTime = video.currentTime;
         capturing = true;
         let compressionMs;
@@ -217,6 +249,7 @@
           frames += 1;
           lastFrameClass = result.classification ?? 'Unavailable';
           const receivedAt = performance.now();
+          paceReceipt(receivedAt);
           const previouslyDisplayed = displayed;
           const count = result.videoDisplayed;
           if (Number.isInteger(count) && count >= 0 && count <= 255) {

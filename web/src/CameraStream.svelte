@@ -1,6 +1,6 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
-  import { CAMERA_STATES, CLASSES, parseCameraFrame, watchUrl } from './cameraStream.js';
+  import { CAMERA_STATES, CLASSES, Playout, parseCameraFrame, watchUrl } from './cameraStream.js';
 
   let socket;
   let retry;
@@ -12,9 +12,41 @@
   let error = $state('');
   let fps = $state(0);
   let frames = 0;
-  let shownSeq = 0;
+  let queuedSeq = 0;
   let windowStart = performance.now();
   let closed = false;
+  // Decoded frames wait here and go on screen on the playout clock.
+  const playout = new Playout();
+  let animation;
+  let lastRefresh = 0, refreshMs = 1000 / 60;
+
+  function show(frame) {
+    if (image) URL.revokeObjectURL(image);
+    image = frame.url;
+    label = frame.label ?? '';
+    lcd = frame.lcd;
+    frames++;
+    const now = performance.now();
+    if (now - windowStart >= 1000) {
+      fps = frames * 1000 / (now - windowStart);
+      frames = 0;
+      windowStart = now;
+    }
+  }
+
+  function refresh(now) {
+    animation = requestAnimationFrame(refresh);
+    // the screen's refresh interval (60, 120 Hz ...), for the clock's rounding
+    if (lastRefresh && now - lastRefresh < 100) refreshMs += (now - lastRefresh - refreshMs) / 16;
+    lastRefresh = now;
+    const frame = playout.take(now, refreshMs);
+    if (frame) show(frame);
+  }
+
+  function clearPlayout() {
+    for (const frame of playout.queue) URL.revokeObjectURL(frame.url);
+    playout.reset();
+  }
 
   function connect() {
     error = '';
@@ -28,7 +60,11 @@
         if (message.viewers !== undefined) viewers = message.viewers;
         if (message.camera) {
           camera = message.camera;
-          if (camera !== 'live') { image = ''; label = ''; lcd = null; fps = 0; }
+          if (camera !== 'live') {
+            clearPlayout();
+            if (image) URL.revokeObjectURL(image);
+            image = ''; label = ''; lcd = null; fps = 0;
+          }
         }
         return;
       }
@@ -41,21 +77,12 @@
       loaded.onload = loaded.onerror = () => {
         if (socket?.readyState === WebSocket.OPEN) socket.send('ACK');
         // The ESP32 compresses two frames at once, so one can overtake the
-        // other; a sequence number below the last shown is an older frame.
+        // other; a sequence number below the last queued is an older frame.
         // (A much lower one means the FPGA started counting again.)
-        if (frame.seq <= shownSeq && shownSeq - frame.seq < 100) { URL.revokeObjectURL(url); return; }
-        shownSeq = frame.seq;
-        if (image) URL.revokeObjectURL(image);
-        image = url;
-        label = frame.label ?? '';
-        lcd = frame.lcd;
-        frames++;
-        const now = performance.now();
-        if (now - windowStart >= 1000) {
-          fps = frames * 1000 / (now - windowStart);
-          frames = 0;
-          windowStart = now;
-        }
+        if (frame.seq <= queuedSeq && queuedSeq - frame.seq < 100) { URL.revokeObjectURL(url); return; }
+        queuedSeq = frame.seq;
+        const dropped = playout.push({ url, label: frame.label, lcd: frame.lcd }, performance.now());
+        for (const old of dropped) URL.revokeObjectURL(old.url);
       };
       loaded.src = url;
     };
@@ -105,11 +132,16 @@
     return out;
   });
 
-  onMount(connect);
+  onMount(() => {
+    connect();
+    animation = requestAnimationFrame(refresh);
+  });
   onDestroy(() => {
     closed = true;
     clearTimeout(retry);
+    cancelAnimationFrame(animation);
     socket?.close();
+    clearPlayout();
     if (image) URL.revokeObjectURL(image);
   });
 </script>

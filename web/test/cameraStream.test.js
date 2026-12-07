@@ -45,3 +45,31 @@ test('watch URL follows the page', () => {
   assert.equal(watchUrl(new URL('https://example.test/')), 'wss://example.test/api/watch');
   assert.equal(watchUrl(new URL('http://localhost:8787/')), 'ws://localhost:8787/api/watch');
 });
+
+test('playout evens out bunched frames', async () => {
+  const { Playout } = await import('../src/cameraStream.js');
+  const playout = new Playout();
+  // 25 fps on average, arriving in pairs 0 ms apart every 80 ms
+  const shown = [];
+  let next = 0;
+  for (let now = 0; now < 4000; now += 1000 / 60) {
+    while (next <= now) { playout.push(next, next); playout.push(next + 0.01, next + 0.01); next += 80; }
+    const frame = playout.take(now);
+    if (frame !== null) shown.push(now);
+  }
+  // after a second to measure the rate
+  const gaps = shown.filter(t => t > 1000).map((t, i, all) => i ? t - all[i - 1] : null).slice(1);
+  // every gap one or two (at most three) 60 Hz refreshes, never the 0/80 ms of the arrivals
+  for (const gap of gaps) assert.ok(gap > 30 && gap < 55, `gap ${gap}`);
+  assert.ok(Math.abs(shown.length - 4000 / 40) < 6, `${shown.length} frames shown`);
+});
+
+test('playout drops the oldest when far behind', async () => {
+  const { Playout } = await import('../src/cameraStream.js');
+  const playout = new Playout();
+  let dropped = [];
+  for (let i = 0; i < 8; i++) dropped = dropped.concat(playout.push(i, i * 40));
+  assert.ok(dropped.length > 0);
+  assert.ok(playout.queue.length <= Playout.MAX_WAITING + 1);
+  assert.equal(playout.queue.at(-1), 7);
+});
