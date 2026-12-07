@@ -18,9 +18,11 @@ const MAX_WINDOW = 12;
 // connected; each goes to every viewer that has acknowledged its earlier
 // frames, so a slow viewer skips frames instead of piling them up. At 25 fps
 // a frame leaves every 40 ms, so the window must cover a viewer's round trip
-// (browser <-> Cloudflare, often 50-150 ms on Wi-Fi or mobile).
+// (browser <-> this relay, measured up to ~250 ms: 6 frames held a viewer to
+// 15 fps then). The viewer page plays frames out on its own clock and drops
+// any that pile up, so a bigger window costs no on-screen delay.
 const MAX_VIEWERS = 20;
-const VIEWER_WINDOW = 6;
+const VIEWER_WINDOW = 12;
 const VIEWERS_PACKET = 7, CAMERA_STATUS = 0x53;
 const STREAM_HEADER = 12;
 function deviceWindow(headers) {
