@@ -72,7 +72,8 @@
   const LCD = { text: '#ffffff', dim: '#00ffff', busy: '#ffff00', good: '#00ff00', bad: '#ff0000' };
   function box(x, y, w, h, text, color, scale = 1) {
     while (scale > 1 && 8 * scale * text.length > w) scale--;
-    return { x: x + w / 2, y: y + h / 2, text: text.slice(0, Math.floor(w / (8 * scale))), color, size: 16 * scale };
+    const shown = text.slice(0, Math.floor(w / (8 * scale)));
+    return { x: x + w / 2, y: y + h / 2, text: shown, width: 8 * scale * shown.length, color, size: 14 * scale };
   }
   const bands = $derived.by(() => {
     if (!image) return [];
@@ -133,7 +134,8 @@
         <rect width="320" height="480" fill="#000" />
         <image href={image} x="0" y="80" width="320" height="320" />
         {#each bands as t, i (i)}
-          <text x={t.x} y={t.y} fill={t.color} font-size={t.size}>{t.text}</text>
+          <text x={t.x} y={t.y} fill={t.color} font-size={t.size} textLength={t.width}
+                lengthAdjust="spacingAndGlyphs">{t.text}</text>
         {/each}
       </svg>
     {:else}
