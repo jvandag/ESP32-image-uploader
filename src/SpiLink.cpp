@@ -21,6 +21,12 @@ constexpr size_t kMinChunk = 512;
 // Quad write command (CMD.QUAD | CMD.WRITE) and the FPGA's "quad welcome"
 // user-status bit (set by the FPGA app while SW6 is down).
 constexpr uint8_t kCmdQuadWrite = 0x81;
+// Quad read (wb_esp_spi v2.4): CMD.QUAD | CMD.READ, dummy clocks in bits 6:3.
+constexpr uint8_t kCmdQuadRead = 0x82;
+// Payload per quad read: 7 header bytes + 1025 = 1032, a multiple of 4, so DMA
+// needs no bounce buffer; the FPGA's TX FIFO (1 KB + its output byte) never
+// offers more.
+constexpr size_t kQuadReadChunk = 1025;
 constexpr uint16_t kStatusQuad = 0x0010, kStatusJpeg = 0x0020, kStatusVideo = 0x0040;
 constexpr uint16_t kStatusPipeline = 0x0080;
 constexpr uint16_t kStatusJpegVideo = 0x0002;
@@ -170,15 +176,81 @@ bool SpiLink::waitUser(uint16_t mask, uint16_t value, uint32_t timeout) {
 bool SpiLink::readReplies() {
   // Eight reads bound the work per call, even if the FPGA continuously
   // generates output. Partial lines and frames continue next time.
+  maybeCalibrateQuadRead();
   for (int batch = 0; available_ && batch < 8; ++batch) {
-    if (!exchange(2, 0, nullptr, 1024)) return false;
-    // This READ's header is a fresh snapshot: only min(TX_AVAIL, 1024) bytes
+    const bool quad = quadReads();
+    const size_t chunk = quad ? kQuadReadChunk : 1024;
+    if (quad ? !quadRead(chunk) : !exchange(2, 0, nullptr, chunk)) return false;
+    // This READ's header is a fresh snapshot: only min(TX_AVAIL, chunk) bytes
     // are real; the rest is filler (the FPGA does not remove those bytes).
-    const size_t got = std::min<size_t>(available_, 1024);
+    const size_t got = std::min<size_t>(available_, chunk);
     available_ -= static_cast<uint16_t>(got);
-    consume(rx_ + kHeader, got);
+    consume(quad ? rx_ + kHeader - 1 : rx_ + kHeader, got);
   }
   return true;
+}
+
+void SpiLink::maybeCalibrateQuadRead() {
+  if (!quad_ || !(user_ & kStatusQuad)) return;
+  if (qreadTried_ && (qreadDummy_ || static_cast<int32_t>(millis() - qreadRetryAt_) < 0)) return;
+  calibrateQuadRead();
+  if (!qreadDummy_) qreadRetryAt_ = millis() + 10000;
+}
+
+bool SpiLink::quadReads() const {
+  return qreadDummy_ && quad_ && (user_ & kStatusQuad);
+}
+
+bool SpiLink::quadRead(size_t size) {
+  if (!quad_ || !qreadDummy_ || kHeader - 1 + size > kHeader + kPayload) return false;
+  spi_transaction_ext_t t = {};
+  t.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_DUMMY;   // command on MOSI alone
+  t.base.cmd = kCmdQuadRead | static_cast<uint8_t>(qreadDummy_ << 3);
+  t.dummy_bits = qreadDummy_;      // clocks (the data phase carries 4 bits per clock)
+  t.base.rxlength = (kHeader - 1 + size) * 8;
+  t.base.rx_buffer = rx_;
+  csLow();
+  const esp_err_t result = waitForSpi_ ? spi_device_transmit(quad_, &t.base)
+                                       : spi_device_polling_transmit(quad_, &t.base);
+  csHigh();
+  if (result != ESP_OK) return false;
+  uint8_t header[kHeader];
+  header[0] = 0xA5;                // the sync byte goes out during the command
+  memcpy(header + 1, rx_, kHeader - 1);
+  if (parseHeader(header, 2, 0)) return true;
+  // A bad header (the FPGA was reloaded with an older build?): back to
+  // single-line reads, and calibrate again later.
+  qreadDummy_ = 0;
+  qreadRetryAt_ = millis() + 10000;
+  return false;
+}
+
+// The FPGA puts the first data nibble out on the falling edge before the
+// first rising edge after D dummy clocks. Whether the S3 adds clocks of its
+// own (input-delay compensation) is not documented per pin setup, so try the
+// candidates and keep the first whose header matches a fresh status poll.
+void SpiLink::calibrateQuadRead() {
+  qreadTried_ = true;
+  qreadDummy_ = 0;
+  if (!quad_) return;
+  for (uint8_t d = 2; d <= 6 && !qreadDummy_; ++d) {
+    int good = 0;
+    for (int i = 0; i < 3; ++i) {
+      if (!exchange(0)) return;
+      const uint16_t user = user_, avail = available_;
+      if (avail) { readReplies(); continue; }     // keep the TX FIFO empty for the probe
+      qreadDummy_ = d;
+      // 7 header bytes + 1: a multiple of 4. TX_AVAIL was 0 a moment ago; if a
+      // byte arrived since, it is real data and goes to consume().
+      const bool ok = quadRead(1) && user_ == user;
+      if (ok && available_) { consume(rx_ + kHeader - 1, 1); available_ = 0; }
+      qreadDummy_ = 0;
+      if (ok) ++good;
+    }
+    if (good == 3) qreadDummy_ = d;
+  }
+  Serial.printf("[spi] quad reads: %s (dummy %u)\n", qreadDummy_ ? "on" : "not answered (older FPGA build)",
+                static_cast<unsigned>(qreadDummy_));
 }
 
 void SpiLink::consume(const uint8_t* data, size_t size) {
@@ -200,6 +272,8 @@ void SpiLink::consume(const uint8_t* data, size_t size) {
         done.data = binDst_;
         done.seq = binSeq_;
         memcpy(done.label, binLabel_, sizeof(done.label));
+        done.jpegSize = binJpeg_;
+        done.quality = binQuality_;
         binDst_ = nullptr;
       }
       continue;
@@ -220,10 +294,17 @@ void SpiLink::consume(const uint8_t* data, size_t size) {
 void SpiLink::handleLine() {
   // A camera frame header (searched, not matched at the start: after a
   // dropped frame the line can begin with leftover bytes).
-  if (const char* frame = strstr(line_.c_str(), "CAMFRAME ")) {
-    unsigned int seq = 0, bytes = 0;
+  const char* frame = strstr(line_.c_str(), "CAMFRAME ");
+  const char* jpeg = frame ? nullptr : strstr(line_.c_str(), "CAMJPEG ");
+  if (frame || jpeg) {
+    unsigned int seq = 0, bytes = 0, quality = 0;
     char label[8] = "";
-    if (sscanf(frame, "CAMFRAME %u %u %7s", &seq, &bytes, label) == 3 && bytes == kCameraFrameBytes) {
+    const bool ok = frame ? sscanf(frame, "CAMFRAME %u %u %7s", &seq, &bytes, label) == 3 && bytes == kCameraFrameBytes
+                          : sscanf(jpeg, "CAMJPEG %u %u %7s %u", &seq, &bytes, label, &quality) == 4 &&
+                            bytes > 0 && bytes <= kCameraFrameBytes;
+    if (ok) {
+      binJpeg_ = jpeg ? bytes : 0;
+      binQuality_ = static_cast<uint8_t>(quality);
       binLeft_ = bytes;
       binGot_ = 0;
       binLast_ = millis();
@@ -279,10 +360,13 @@ bool SpiLink::pumpFrames(uint32_t timeoutMs) {
       if (!(ok = exchange(0))) break;
       if (!available_) { vTaskDelay(1); continue; }
     }
-    if (!(ok = exchange(2, 0, nullptr, 1024))) break;
-    const size_t got = std::min<size_t>(available_, 1024);
+    maybeCalibrateQuadRead();
+    const bool quad = quadReads();
+    const size_t chunk = quad ? kQuadReadChunk : 1024;
+    if (!(ok = quad ? quadRead(chunk) : exchange(2, 0, nullptr, chunk))) break;
+    const size_t got = std::min<size_t>(available_, chunk);
     available_ -= static_cast<uint16_t>(got);
-    consume(rx_ + kHeader, got);
+    consume(quad ? rx_ + kHeader - 1 : rx_ + kHeader, got);
   }
   waitForSpi_ = false;
   return ok && doneCount_ > 0;
@@ -295,13 +379,15 @@ bool SpiLink::addFrameSink(uint8_t* buffer) {
   return true;
 }
 
-uint8_t* SpiLink::takeFrame(uint32_t& seq, char* label, size_t labelSize) {
+uint8_t* SpiLink::takeFrame(uint32_t& seq, char* label, size_t labelSize, size_t& jpegSize, uint8_t& quality) {
   if (!doneCount_) return nullptr;
   const Done frame = done_[0];
   for (int i = 1; i < doneCount_; ++i) done_[i - 1] = done_[i];
   --doneCount_;
   seq = frame.seq;
   snprintf(label, labelSize, "%s", frame.label);
+  jpegSize = frame.jpegSize;
+  quality = frame.quality;
   return frame.data;
 }
 
@@ -310,19 +396,21 @@ bool SpiLink::readBench(uint8_t* dst, size_t bytes, uint32_t& us, uint32_t& read
   if (bytes == 0 || bytes > 0xFFFFFF) return false;
   // Clear queued text first: the test bytes must be the first thing in the TX FIFO.
   for (int i = 0; i < 20 && exchange(0) && available_; ++i) readReplies();
+  maybeCalibrateQuadRead();
   if (!exchange(4, 0x03000000u | static_cast<uint32_t>(bytes))) return false;
   size_t got = 0;
   uint32_t last = millis();
   const uint32_t start = micros();
+  const bool quad = quadReads();
   while (got < bytes) {
     // Never clock past the test block: the TXTEST text line follows it.
-    const size_t want = std::min<size_t>(1024, bytes - got);
-    if (!exchange(2, 0, nullptr, want)) return false;
+    const size_t want = std::min<size_t>(quad ? kQuadReadChunk : 1024, bytes - got);
+    if (quad ? !quadRead(want) : !exchange(2, 0, nullptr, want)) return false;
     ++reads;
     // Only the TX_AVAIL captured in this READ's own header is real data.
     const size_t n = std::min<size_t>(available_, want);
     if (n) {
-      memcpy(dst + got, rx_ + kHeader, n);
+      memcpy(dst + got, quad ? rx_ + kHeader - 1 : rx_ + kHeader, n);
       got += n;
       last = millis();
     } else if (millis() - last > 2000) {

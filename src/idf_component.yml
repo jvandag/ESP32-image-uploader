@@ -1,0 +1,5 @@
+# env:esp32s3_idf: components the prebuilt Arduino SDK used to include.
+dependencies:
+  idf: ">=4.4,<5.0"
+  espressif/esp32-camera: "~2.0.4"   # img_converters.h (fmt2jpg_cb) for the raw camera stream
+  joltwallet/littlefs: "~1.10.0"     # LittleFS (the local website)

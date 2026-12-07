@@ -12,13 +12,15 @@ const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends
 // the next frames upload while the FPGA is busy with the previous one; it
 // reports how many in X-Camera-Window (the first protocol 4 firmware had 3).
 const PROTOCOLS = ['3', '4', '5'];
-const MAX_WINDOW = 8;
+const MAX_WINDOW = 12;
 // Camera stream (protocol 5 firmware): anyone may watch the FPGA's camera.
 // The device sends JPEG frames ("CAM1" header) only while viewers are
 // connected; each goes to every viewer that has acknowledged its earlier
-// frames, so a slow viewer skips frames instead of piling them up.
+// frames, so a slow viewer skips frames instead of piling them up. At 25 fps
+// a frame leaves every 40 ms, so the window must cover a viewer's round trip
+// (browser <-> Cloudflare, often 50-150 ms on Wi-Fi or mobile).
 const MAX_VIEWERS = 20;
-const VIEWER_WINDOW = 2;
+const VIEWER_WINDOW = 6;
 const VIEWERS_PACKET = 7, CAMERA_STATUS = 0x53;
 const STREAM_HEADER = 12;
 function deviceWindow(headers) {

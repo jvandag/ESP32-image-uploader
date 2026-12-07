@@ -443,3 +443,7 @@ cloud/dist/
 .wrangler/
 .dev.vars*
 .npm-cache/
+
+# ESP-IDF build (env:esp32s3_idf): downloaded components and the generated sdkconfig
+managed_components/
+sdkconfig.esp32s3_idf

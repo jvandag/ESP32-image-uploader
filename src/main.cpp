@@ -331,6 +331,10 @@ void connectNetwork() {
 // Arduino runs setup once after reset, then repeatedly calls loop below.
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  // USB console: never wait for a host that is not reading (keeps the video loop fast).
+  Serial.setTxTimeoutMs(0);
+#endif
   filesystemReady = LittleFS.begin(false);
   // false above forbids automatic formatting if mounting fails. The remedy is
   // to upload the website filesystem image, not erase it silently at runtime.

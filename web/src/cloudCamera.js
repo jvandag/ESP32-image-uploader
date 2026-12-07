@@ -123,7 +123,7 @@ export async function connectCloudCamera(token, signal) {
     };
     // Frames the relay and ESP32 accept before the first receipt returns
     // (relay protocol 4 firmware: as many buffers as it has; older firmware: 1).
-    send.window = Math.max(1, Math.min(8, Number(hello.window) || 1));
+    send.window = Math.max(1, Math.min(12, Number(hello.window) || 1));
     return send;
   } catch (error) {
     signal.removeEventListener('abort', close);

@@ -70,14 +70,24 @@ class SpiLink {
   bool readBench(uint8_t* dst, size_t bytes, uint32_t& us, uint32_t& reads, uint32_t& bad);
   // Quad data lines configured (the FPGA decides per image whether to use them).
   bool quadCapable() const { return quad_ != nullptr; }
+  // Quad reads (wb_esp_spi v2.4): dummy clocks found by calibrateQuadRead(),
+  // 0 if the FPGA does not answer them (older bitstream) or not tried yet.
+  uint8_t quadReadDummy() const { return qreadDummy_; }
+  // Quad reads in use now: calibrated, and the FPGA app offers quad (SW1 down).
+  bool quadReads() const;
 
   // Camera stream (website viewers). The FPGA sends "CAMFRAME <seq> <bytes>
   // <class>" lines, each followed by a 320x320 RGB565 frame (high byte first),
-  // while it gets requestCameraFrames() at least every 2 s in camera mode.
+  // or, from its hardware JPEG encoder, "CAMJPEG <seq> <bytes> <class>
+  // <quality>" lines, each followed by a whole JPEG file (at most
+  // kCameraFrameBytes), while it gets requestCameraFrames() at least every 2 s
+  // in camera mode.
   static constexpr size_t kCameraFrameBytes = 320 * 320 * 2;
   // Camera mode with streaming allowed (SW13 down), from the last status word.
   bool cameraStreamAllowed() const { return (user_ & 0x0001) && !(user_ & 0x0080) && (user_ & 0x0100); }
-  bool requestCameraFrames() { return exchange(4, 0x04000000u); }
+  // Keep-alive with the number of website viewers (0x0480NNNN; the FPGA
+  // shows it on its 7-segment display). 0 stops the frames at once.
+  bool requestCameraFrames(uint16_t viewers) { return exchange(4, 0x04800000u | viewers); }
   // Buffers (kCameraFrameBytes each) for the next frames, used in order; a
   // frame that arrives with none queued is read and dropped. Queue them
   // ahead: the next frame's header often comes in the same read as the end
@@ -87,8 +97,9 @@ class SpiLink {
   // Read until a frame has arrived or timeoutMs passes.
   bool pumpFrames(uint32_t timeoutMs);
   // The oldest complete frame: its buffer, sequence number and class
-  // ("bird".."horse", "none"); nullptr if none.
-  uint8_t* takeFrame(uint32_t& seq, char* label, size_t labelSize);
+  // ("bird".."horse", "none"); nullptr if none. jpegSize: 0 for a raw frame,
+  // else the bytes of the JPEG file in the buffer (quality: its JPEG quality).
+  uint8_t* takeFrame(uint32_t& seq, char* label, size_t labelSize, size_t& jpegSize, uint8_t& quality);
  private:
   // One complete CS-low header+payload transaction. command bits are WRITE=1,
   // READ=2, MAILBOX=4; zero is a header-only status poll. Updates cached status.
@@ -104,6 +115,17 @@ class SpiLink {
   bool waitUser(uint16_t mask, uint16_t value, uint32_t timeout);
   // Read bounded portions of the peer TX FIFO; assemble lines across reads.
   bool readReplies();
+  // One quad read: CMD 0x82 | D << 3, D dummy clocks, then header bytes 1-7
+  // and `size` payload bytes into rx_ (payload at rx_ + 7). Updates the
+  // cached status from that header. Reads exactly 7 + size bytes: the FPGA
+  // removes each byte from its TX FIFO as it is clocked out.
+  bool quadRead(size_t size);
+  // Try dummy counts until a quad read's header matches a status poll.
+  void calibrateQuadRead();
+  uint8_t qreadDummy_ = 0;         // 0: no quad reads
+  bool qreadTried_ = false;
+  uint32_t qreadRetryAt_ = 0;      // millis(): calibrate again after a failed quad read
+  void maybeCalibrateQuadRead();
   // Everything read from the TX FIFO goes through here: text lines, and the
   // binary camera frame after each CAMFRAME line.
   void consume(const uint8_t* data, size_t size);
@@ -111,13 +133,15 @@ class SpiLink {
   bool waitForSpi_ = false;        // block (interrupt) instead of busy-waiting on transfers
   uint8_t* sinks_[kFrameQueue] = {};   // buffers for the next frames, in order
   int sinkCount_ = 0;
-  struct Done { uint8_t* data; uint32_t seq; char label[8]; };
+  struct Done { uint8_t* data; uint32_t seq; char label[8]; size_t jpegSize; uint8_t quality; };
   Done done_[kFrameQueue] = {};        // complete frames, oldest first
   int doneCount_ = 0;
   uint8_t* binDst_ = nullptr;      // frame being read (nullptr: dropping it)
   size_t binLeft_ = 0, binGot_ = 0;
   uint32_t binLast_ = 0;           // millis() of the last frame byte
   uint32_t binSeq_ = 0;
+  size_t binJpeg_ = 0;             // JPEG bytes of the frame being read (0: raw)
+  uint8_t binQuality_ = 0;
   char binLabel_[8] = "";
   // Chip select: by the SPI peripheral (single-line build), or by software
   // when a second (quad) device shares the bus and the CS pin.
@@ -126,7 +150,7 @@ class SpiLink {
   // Driver-owned device handles and our reusable 8+4096-byte transfer buffers.
   // They live for the firmware's lifetime; this class is intended as a singleton.
   spi_device_handle_t device_ = nullptr;   // full duplex: polls, reads, mailbox, WRITEs
-  spi_device_handle_t quad_ = nullptr;     // half duplex: quad writes (0x81 + payload)
+  spi_device_handle_t quad_ = nullptr;     // half duplex: quad writes (0x81) and reads (0x82)
   bool manualCs_ = false;
   uint8_t* tx_ = nullptr;                  // exchange(): polls, reads, mailbox
   // Image payload double buffer. Separate from tx_, which every status poll
