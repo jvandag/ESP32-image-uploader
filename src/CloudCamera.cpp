@@ -71,7 +71,9 @@ uint32_t outGeneration;    // bumped when a session ends, so a late send is not 
 // viewer count (3 bytes: 7, count high, count low); the device reports whether
 // the FPGA offers the camera (4 bytes: 'S', 0/1, 0, 0) and, while anyone
 // watches, sends frames: "CAM1", sequence (4), class (0-3, 0xFE none),
-// JPEG quality, 2 reserved, then the JPEG. The stages run at once: the
+// JPEG quality, N, 1 reserved, N bytes of LCD info (FPGA JPEGs only: verdict
+// -2..3 and four scores as int8, zoom step, zoom steps, CNN ms x10 and
+// results/s x10 as uint16 BE, flags), then the JPEG. The stages run at once: the
 // Arduino loop reads a frame from the FPGA, two encodeTasks (one per core: a
 // 320x320 software encode takes ~200 ms) compress earlier ones, sendTask
 // uploads them. A frame the FPGA's hardware encoder already compressed
@@ -384,17 +386,21 @@ void serviceStream(SpiLink& link, bool spiReady) {
   char label[8];
   size_t jpegSize;
   uint8_t quality;
+  uint8_t info[SpiLink::kFrameInfoBytes];
+  size_t infoSize;
   static uint32_t lastSeq;
-  while (uint8_t* frame = link.takeFrame(seq, label, sizeof(label), jpegSize, quality)) {
+  while (uint8_t* frame = link.takeFrame(seq, label, sizeof(label), jpegSize, quality, info, infoSize)) {
     if (jpegSize) {
       // Encoded by the FPGA: add the CAM1 header in front and send it as it is.
-      memmove(frame + StreamHeader, frame, jpegSize);
+      memmove(frame + StreamHeader + infoSize, frame, jpegSize);
       memcpy(frame, "CAM1", 4);
       writeBigEndian(frame + 4, seq, 4);
       frame[8] = streamLabel(label);
       frame[9] = quality;
-      frame[10] = frame[11] = 0;
-      const JpegFrame jpeg{frame, StreamHeader + jpegSize, true};
+      frame[10] = static_cast<uint8_t>(infoSize);
+      frame[11] = 0;
+      memcpy(frame + StreamHeader, info, infoSize);
+      const JpegFrame jpeg{frame, StreamHeader + infoSize + jpegSize, true};
       xQueueSend(jpegFull, &jpeg, 0);   // as many places as all buffers: never full
     } else {
       const RawFrame raw{frame, seq, streamLabel(label)};

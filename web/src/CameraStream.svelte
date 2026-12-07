@@ -1,11 +1,12 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
-  import { CAMERA_STATES, parseCameraFrame, watchUrl } from './cameraStream.js';
+  import { CAMERA_STATES, CLASSES, parseCameraFrame, watchUrl } from './cameraStream.js';
 
   let socket;
   let retry;
   let image = $state('');
   let label = $state('');
+  let lcd = $state(null);
   let viewers = $state(0);
   let camera = $state('connecting');
   let error = $state('');
@@ -27,7 +28,7 @@
         if (message.viewers !== undefined) viewers = message.viewers;
         if (message.camera) {
           camera = message.camera;
-          if (camera !== 'live') { image = ''; label = ''; fps = 0; }
+          if (camera !== 'live') { image = ''; label = ''; lcd = null; fps = 0; }
         }
         return;
       }
@@ -47,6 +48,7 @@
         if (image) URL.revokeObjectURL(image);
         image = url;
         label = frame.label ?? '';
+        lcd = frame.lcd;
         frames++;
         const now = performance.now();
         if (now - windowStart >= 1000) {
@@ -63,6 +65,44 @@
       retry = setTimeout(connect, 3000);
     };
   }
+
+  // The FPGA's LCD around the picture (320x480: 80 px bands above and below
+  // the 320x320 image), from the frame header. Text as lcd_box() draws it:
+  // 8x16 font at scale 1-3, shrunk to fit, centred in its box.
+  const LCD = { text: '#ffffff', dim: '#00ffff', busy: '#ffff00', good: '#00ff00', bad: '#ff0000' };
+  function box(x, y, w, h, text, color, scale = 1) {
+    while (scale > 1 && 8 * scale * text.length > w) scale--;
+    return { x: x + w / 2, y: y + h / 2, text: text.slice(0, Math.floor(w / (8 * scale))), color, size: 16 * scale };
+  }
+  const bands = $derived.by(() => {
+    if (!image) return [];
+    const top = 0, bottom = 400, half = 160;
+    const out = [
+      box(0, top + 6, half, 20, lcd?.cpuPath ? 'CAMERA (CPU path)' : 'CAMERA (hw path)', LCD.dim),
+      box(0, top + 26, half, 50, 'LIVE', LCD.text, 3),
+    ];
+    if (lcd?.testBars) {
+      out.push(box(half, top + 6, half, 20, 'no camera', LCD.dim), box(half, top + 30, half, 40, 'test bars', LCD.busy, 2));
+    } else if (lcd) {
+      out.push(box(half, top + 6, half, 20, 'zoom', LCD.dim),
+               box(half, top + 30, half, 40, `${lcd.zoom} of ${lcd.zooms}`, LCD.text, 2));
+    }
+    if (lcd && !lcd.cnn) {
+      out.push(box(0, bottom, 320, 32, 'no CNN in this bitstream', LCD.bad));
+      return out;
+    }
+    const verdict = lcd ? lcd.verdict : CLASSES.indexOf(label) >= 0 ? CLASSES.indexOf(label) : label ? -1 : -2;
+    out.push(verdict === -2 ? box(0, bottom, 320, 32, 'classifying...', LCD.busy, 2)
+           : verdict < 0 ? box(0, bottom, 320, 32, 'No animal detected', LCD.busy, 2)
+           : box(0, bottom, 320, 32, CLASSES[verdict], LCD.good, 2));
+    if (lcd && verdict !== -2) {
+      out.push(box(0, bottom + 32, 320, 16, CLASSES.map((name, i) => `${name} ${lcd.scores[i]}`).join(' '), LCD.text),
+               box(0, bottom + 48, 320, 16, `CNN ${lcd.cnnMs.toFixed(1)} ms   ${lcd.resultsPerSecond.toFixed(1)} results/s`, LCD.dim));
+    }
+    out.push(box(0, bottom + 64, 320, 16,
+                 lcd?.testBars ? 'BTNC freeze  BTND info' : 'BTNC freeze  BTNL/R zoom  BTND info', LCD.dim));
+    return out;
+  });
 
   onMount(connect);
   onDestroy(() => {
@@ -89,7 +129,13 @@
   <section class="panel" aria-label="FPGA camera view">
     <h2>Camera view</h2>
     {#if image}
-      <img src={image} alt="Live view from the FPGA camera" width="320" height="320" />
+      <svg class="lcd" viewBox="0 0 320 480" role="img" aria-label="Live view from the FPGA camera, as on the board's screen">
+        <rect width="320" height="480" fill="#000" />
+        <image href={image} x="0" y="80" width="320" height="320" />
+        {#each bands as t, i (i)}
+          <text x={t.x} y={t.y} fill={t.color} font-size={t.size}>{t.text}</text>
+        {/each}
+      </svg>
     {:else}
       <p class="hint">The camera view appears here while the FPGA is streaming.</p>
     {/if}
@@ -97,11 +143,17 @@
 </div>
 
 <style>
-  img {
+  .lcd {
+    display: block;
     width: min(100%, 420px);
-    aspect-ratio: 1;
+    aspect-ratio: 2 / 3;
     border-radius: 10px;
-    background: #0c141c;
-    image-rendering: auto;
+    background: #000;
+  }
+  .lcd text {
+    font-family: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
+    text-anchor: middle;
+    dominant-baseline: central;
+    white-space: pre;
   }
 </style>

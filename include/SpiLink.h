@@ -99,7 +99,11 @@ class SpiLink {
   // The oldest complete frame: its buffer, sequence number and class
   // ("bird".."horse", "none"); nullptr if none. jpegSize: 0 for a raw frame,
   // else the bytes of the JPEG file in the buffer (quality: its JPEG quality).
-  uint8_t* takeFrame(uint32_t& seq, char* label, size_t labelSize, size_t& jpegSize, uint8_t& quality);
+  // What the FPGA's LCD shows around the picture, from a CAMJPEG header
+  // (website stream header bytes, see CloudCamera.cpp); infoSize 0 if absent.
+  static constexpr size_t kFrameInfoBytes = 12;
+  uint8_t* takeFrame(uint32_t& seq, char* label, size_t labelSize, size_t& jpegSize, uint8_t& quality,
+                     uint8_t* info, size_t& infoSize);
  private:
   // One complete CS-low header+payload transaction. command bits are WRITE=1,
   // READ=2, MAILBOX=4; zero is a header-only status poll. Updates cached status.
@@ -133,7 +137,8 @@ class SpiLink {
   bool waitForSpi_ = false;        // block (interrupt) instead of busy-waiting on transfers
   uint8_t* sinks_[kFrameQueue] = {};   // buffers for the next frames, in order
   int sinkCount_ = 0;
-  struct Done { uint8_t* data; uint32_t seq; char label[8]; size_t jpegSize; uint8_t quality; };
+  struct Done { uint8_t* data; uint32_t seq; char label[8]; size_t jpegSize; uint8_t quality;
+                uint8_t info[kFrameInfoBytes]; uint8_t infoSize; };
   Done done_[kFrameQueue] = {};        // complete frames, oldest first
   int doneCount_ = 0;
   uint8_t* binDst_ = nullptr;      // frame being read (nullptr: dropping it)
@@ -142,6 +147,8 @@ class SpiLink {
   uint32_t binSeq_ = 0;
   size_t binJpeg_ = 0;             // JPEG bytes of the frame being read (0: raw)
   uint8_t binQuality_ = 0;
+  uint8_t binInfo_[kFrameInfoBytes] = {};
+  uint8_t binInfoSize_ = 0;
   char binLabel_[8] = "";
   // Chip select: by the SPI peripheral (single-line build), or by software
   // when a second (quad) device shares the bus and the CS pin.

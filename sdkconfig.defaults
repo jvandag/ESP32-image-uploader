@@ -951,9 +951,11 @@ CONFIG_PARTITION_TABLE_FILENAME="partitions_16MB.csv"
 # ~410 KB/s of browser video (board test: 14.5 fps with 31 KB frames, 18.5
 # fps with 14 KB frames, where the FPGA's per-frame time is the limit).
 # lwIP and Wi-Fi buffers come from PSRAM (CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP),
-# so the bigger window costs no internal RAM.
+# so the bigger window costs no internal RAM. The 32 KB send buffer holds
+# three camera frames: at 16 KB each ~9 KB frame waited for the previous
+# one's last ACK (delayed up to 200 ms) and the camera stream fell to 5 fps.
 CONFIG_LWIP_TCP_WND_DEFAULT=32768
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=0

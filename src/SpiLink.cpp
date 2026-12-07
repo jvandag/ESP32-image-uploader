@@ -1,4 +1,5 @@
 #include "SpiLink.h"
+#include "esp_rom_crc.h"
 // Implementation of the original eight-byte SPI transport plus the RGB888
 // IMAGE mailbox extension and quad writes (wb_esp_spi v2.0). All calls
 // originate on the Arduino main thread.
@@ -37,18 +38,10 @@ constexpr uint8_t kVideoDepth = 0x80, kJpegSelector = 0x4A;
 constexpr bool kQuadPins = (FPGA_PIN_IO2 >= 0) && (FPGA_PIN_IO3 >= 0);
 
 // Ethernet / zlib CRC-32, matching the reference receiver.
-// Start with all ones, process least-significant bits using reflected polynomial
-// 0xEDB88320, then invert. This checksum is over PIXEL BYTES only, not headers.
-// A bitwise implementation avoids allocating a lookup table on the ESP32.
+// zlib CRC-32 (chainable through previous), from the ROM's table-driven
+// version: ~10x faster than the bitwise loop (3.3 ms for a 14 KB JPEG).
 uint32_t crc32(const uint8_t* data, size_t size, uint32_t previous = 0) {
-  uint32_t crc = ~previous;
-  while (size--) {
-    crc ^= *data++;
-    // 0 - (crc & 1) is either 0x00000000 or 0xFFFFFFFF in unsigned arithmetic;
-    // it conditionally selects the polynomial without an explicit branch.
-    for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
-  }
-  return ~crc;
+  return esp_rom_crc32_le(previous, data, size);
 }
 }
 
@@ -277,6 +270,8 @@ void SpiLink::consume(const uint8_t* data, size_t size) {
         memcpy(done.label, binLabel_, sizeof(done.label));
         done.jpegSize = binJpeg_;
         done.quality = binQuality_;
+        memcpy(done.info, binInfo_, sizeof(done.info));
+        done.infoSize = binInfoSize_;
         binDst_ = nullptr;
       }
       continue;
@@ -302,9 +297,30 @@ void SpiLink::handleLine() {
   if (frame || jpeg) {
     unsigned int seq = 0, bytes = 0, quality = 0;
     char label[8] = "";
+    // CAMJPEG may go on with the LCD's bands (newer FPGA app): verdict, four
+    // scores, zoom step and steps, CNN ms x10, results/s x10, flags.
+    int verdict = 0, score[4] = {};
+    unsigned int zoom = 0, zooms = 0, cnn10 = 0, rate10 = 0, flags = 0;
+    const int fields = jpeg ? sscanf(jpeg, "CAMJPEG %u %u %7s %u %d %d %d %d %d %u %u %u %u %u", &seq, &bytes,
+                                     label, &quality, &verdict, &score[0], &score[1], &score[2], &score[3],
+                                     &zoom, &zooms, &cnn10, &rate10, &flags)
+                            : 0;
+    // A JPEG leaves room for the stream header the website gets in front.
     const bool ok = frame ? sscanf(frame, "CAMFRAME %u %u %7s", &seq, &bytes, label) == 3 && bytes == kCameraFrameBytes
-                          : sscanf(jpeg, "CAMJPEG %u %u %7s %u", &seq, &bytes, label, &quality) == 4 &&
-                            bytes > 0 && bytes <= kCameraFrameBytes;
+                          : fields >= 4 && bytes > 0 && bytes <= kCameraFrameBytes - 64;
+    binInfoSize_ = 0;
+    if (ok && fields == 14) {
+      auto s8 = [](int v) { return static_cast<uint8_t>(static_cast<int8_t>(std::max(-128, std::min(127, v)))); };
+      auto u16 = [](unsigned v) { return static_cast<uint16_t>(std::min(v, 65535u)); };
+      binInfo_[0] = s8(verdict);
+      for (int i = 0; i < 4; ++i) binInfo_[1 + i] = s8(score[i]);
+      binInfo_[5] = static_cast<uint8_t>(zoom);
+      binInfo_[6] = static_cast<uint8_t>(zooms);
+      binInfo_[7] = u16(cnn10) >> 8, binInfo_[8] = u16(cnn10) & 0xff;
+      binInfo_[9] = u16(rate10) >> 8, binInfo_[10] = u16(rate10) & 0xff;
+      binInfo_[11] = static_cast<uint8_t>(flags);
+      binInfoSize_ = kFrameInfoBytes;
+    }
     if (ok) {
       binJpeg_ = jpeg ? bytes : 0;
       binQuality_ = static_cast<uint8_t>(quality);
@@ -382,7 +398,8 @@ bool SpiLink::addFrameSink(uint8_t* buffer) {
   return true;
 }
 
-uint8_t* SpiLink::takeFrame(uint32_t& seq, char* label, size_t labelSize, size_t& jpegSize, uint8_t& quality) {
+uint8_t* SpiLink::takeFrame(uint32_t& seq, char* label, size_t labelSize, size_t& jpegSize, uint8_t& quality,
+                            uint8_t* info, size_t& infoSize) {
   if (!doneCount_) return nullptr;
   const Done frame = done_[0];
   for (int i = 1; i < doneCount_; ++i) done_[i - 1] = done_[i];
@@ -391,6 +408,8 @@ uint8_t* SpiLink::takeFrame(uint32_t& seq, char* label, size_t labelSize, size_t
   snprintf(label, labelSize, "%s", frame.label);
   jpegSize = frame.jpegSize;
   quality = frame.quality;
+  memcpy(info, frame.info, sizeof(frame.info));
+  infoSize = frame.infoSize;
   return frame.data;
 }
 

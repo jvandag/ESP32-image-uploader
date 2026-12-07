@@ -42,8 +42,9 @@ function validImage(message) {
 function cameraFrame(message) {
   if (!(message instanceof ArrayBuffer) || message.byteLength < STREAM_HEADER + 4 || message.byteLength > 200000) return false;
   const bytes = new Uint8Array(message);
+  const jpeg = STREAM_HEADER + bytes[10];   // byte 10: LCD info bytes before the JPEG
   return bytes[0] === 67 && bytes[1] === 65 && bytes[2] === 77 && bytes[3] === 49 &&   // "CAM1"
-    bytes[STREAM_HEADER] === 255 && bytes[STREAM_HEADER + 1] === 216;
+    bytes[jpeg] === 255 && bytes[jpeg + 1] === 216;
 }
 
 function viewersPacket(count) {
