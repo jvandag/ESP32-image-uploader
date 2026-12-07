@@ -68,8 +68,8 @@ test('playout drops the oldest when far behind', async () => {
   const { Playout } = await import('../src/cameraStream.js');
   const playout = new Playout();
   let dropped = [];
-  for (let i = 0; i < 8; i++) dropped = dropped.concat(playout.push(i, i * 40));
+  for (let i = 0; i < 20; i++) dropped = dropped.concat(playout.push(i, i * 40));
   assert.ok(dropped.length > 0);
   assert.ok(playout.queue.length <= Playout.MAX_WAITING + 1);
-  assert.equal(playout.queue.at(-1), 7);
+  assert.equal(playout.queue.at(-1), 19);
 });

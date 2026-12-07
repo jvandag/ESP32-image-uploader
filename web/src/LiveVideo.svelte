@@ -6,8 +6,6 @@
   import { connectCloudCamera } from './cloudCamera.js';
 
   const FPS_WINDOW_FRAMES = 30;
-  // Frames kept in flight by the send clock (browser -> relay -> ESP32 queue -> FPGA).
-  const PACE_IN_FLIGHT = 5;
 
   let { hosted = false, requiresAccessKey = null, accessKey = '' } = $props();
 
@@ -146,10 +144,11 @@
       // Send on a clock, not whenever a place frees up (that sends in bursts,
       // and the FPGA shows the frames as unevenly as they were taken). The
       // interval is the average receipt interval, times a scale steered by the
-      // frames in flight toward PACE_IN_FLIGHT: enough to keep the ESP32's
-      // queue from running dry, few enough not to add delay. Captures still
-      // fall on camera frames: the nearest one to each tick.
-      const paceInFlight = Math.min(PACE_IN_FLIGHT, maxInFlight);
+      // frames in flight toward one under the window: a slow route (a 300 ms
+      // round trip) needs most of the window to keep the ESP32's queue from
+      // running dry. Captures still fall on camera frames: the nearest one to
+      // each tick.
+      const paceInFlight = Math.max(1, maxInFlight - 1);
       const receipts = [];
       let paceScale = 1, nextSendAt = 0, lastCameraFrameAt = 0, cameraFrameMs = 1000 / 30;
       function paceMs() {

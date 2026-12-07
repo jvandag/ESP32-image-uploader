@@ -62,7 +62,7 @@ export const CAMERA_STATES = {
 // waiting the interval is 15% shorter; past MAX_WAITING the oldest are
 // dropped, so the delay stays bounded (a background tab, a burst after a stall).
 export class Playout {
-  static MAX_WAITING = 4;
+  static MAX_WAITING = 12;   // the relay's viewer window: a burst of that many is normal on a slow route
   static RESET_MS = 1000;
   static HISTORY = 32;
 
