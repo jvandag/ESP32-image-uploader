@@ -251,19 +251,19 @@
   }
 </script>
 
-<svelte:head><title>Animal Image Uploader</title></svelte:head>
+<svelte:head><title>MobileNetV1 Hardware Accelerator</title></svelte:head>
 
 <!-- The document shell is deliberately static/offline-friendly. All assets are
      bundled into LittleFS; no online font or image service is needed. -->
 <main>
   <header>
-    <div class="brand"><span class="mark" aria-hidden="true">◈</span> FIELD / IMAGE LINK</div>
+    <div class="brand"><span class="mark" aria-hidden="true">◈</span> MobileNetV1 0.25 Width</div>
     {#if !hosted}<p class="connection">{device}</p>{/if}
   </header>
   <section class="intro">
-    <p class="eyebrow">ESP32 ANIMAL CLASSIFIER</p>
-    <h1>Animal classifier</h1>
-    <p>Upload a photo or send live video to the FPGA{hosted ? ', or watch the FPGA board\'s camera' : ''}.</p>
+    <p class="eyebrow">Hardware Accelerated</p>
+    <h1>Animal Classifier</h1>
+    <p>Upload a photo or send live video of a cat, dog, bird, or horse to the FPGA{hosted ? ', or watch the FPGA board\'s camera' : ''}.</p>
   </section>
 
   <fieldset class="input-modes" disabled={busy}>
