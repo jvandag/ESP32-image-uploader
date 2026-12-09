@@ -323,7 +323,6 @@
     {/if}
     {#if starting}<p class="status" role="status">{previewing ? 'Connecting to the ESP32…' : 'Waiting for the camera…'}</p>{/if}
     {#if running && !frames}<p class="status" role="status">Sending the first frame…</p>{/if}
-    {#if lastFrameClass}<p class="status">Latest frame <strong class="prediction">{lastFrameClass}</strong></p>{/if}
     <TransferTiming {timing} />
     {#if frames}
       <p class="status">
@@ -340,6 +339,8 @@
     <!-- svelte-ignore a11y_media_has_caption -->
     <video bind:this={video} muted playsinline hidden={!previewing}></video>
     {#if !previewing}<p class="hint">Start video to show your camera here.</p>{/if}
+    <!-- Shown beside the preview so the result stays in view on narrow screens. -->
+    {#if lastFrameClass}<p class="status preview-result">Latest frame classification<strong class="prediction">{lastFrameClass}</strong></p>{/if}
   </section>
 </div>
 

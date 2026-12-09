@@ -158,7 +158,7 @@
       width = next.naturalWidth; height = next.naturalHeight;
       side = Math.min(width, height); x = y = 50;
       // Start with the largest centered square; no axis is ever enlarged.
-      cropped = false; prepared = null;
+      cropped = false; prepared = null; lastPhotoClass = '';
     } catch (e) {
       // Revoke only the rejected candidate URL. Token checks prevent a stale
       // decode from overwriting a more recent file's error/loading state.
@@ -352,7 +352,6 @@
         {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         {#if message}<p class="success">{message}</p>{/if}
-        {#if lastPhotoClass}<p class="status">Last submitted photo <strong class="prediction">{lastPhotoClass}</strong></p>{/if}
         <TransferTiming {timing} />
       </div>
     </section>
@@ -394,6 +393,11 @@
       {:else}
         <div class="empty"><div class="frame" aria-hidden="true">◈</div><h3>Room for your subject.</h3><p>Your photo and square crop preview<br />will appear here.</p></div>
       {/if}
+      <!-- Shown beside the photo so the result stays in view on narrow screens. -->
+      <div aria-live="polite" aria-atomic="true">
+        {#if busy}<p class="status preview-result">Sending to the FPGA…</p>
+        {:else if lastPhotoClass}<p class="status preview-result">Last submitted photo classification<strong class="prediction">{lastPhotoClass}</strong></p>{/if}
+      </div>
       <div class="preview-footer"><span>PROCESSED IN YOUR BROWSER</span><span>320 × 320 PX OUTPUT</span></div>
     </section>
   </div>

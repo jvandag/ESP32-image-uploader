@@ -571,3 +571,9 @@ progress {
   }
 }
 
+
+/* The classification result sits directly under the camera preview or photo,
+   so it stays in view next to the subject on narrow screens. */
+.preview-result {
+  margin-top: 16px;
+}
