@@ -16,6 +16,7 @@
 #include <img_converters.h>
 #include <time.h>
 #include <sys/time.h>
+#include <atomic>
 
 namespace {
 constexpr size_t IdBytes = 4;
@@ -68,8 +69,10 @@ bool incoming;             // a message is part-way in: the socket task holds th
 uint32_t outGeneration;    // bumped when a session ends, so a late send is not popped twice
 
 // Camera stream to website viewers (relay protocol 5). The relay sends the
-// viewer count (3 bytes: 7, count high, count low); the device reports whether
-// the FPGA offers the camera (4 bytes: 'S', 0/1, 0, 0) and, while anyone
+// viewer count (3 bytes: 7, count high, count low) and a viewer's JPEG quality
+// choice (3 bytes: 8, quality 1-100, 0); the device reports whether the FPGA
+// offers the camera and the quality in use (4 bytes: 'S', 0/1, quality, 0;
+// firmware without the setting sends quality 0) and, while anyone
 // watches, sends frames: "CAM1", sequence (4), class (0-3, 0xFE none),
 // JPEG quality, N, 1 reserved, N bytes of LCD info (FPGA JPEGs only: verdict
 // -2..3 and four scores as int8, zoom step, zoom steps, CNN ms x10 and
@@ -79,14 +82,43 @@ uint32_t outGeneration;    // bumped when a session ends, so a late send is not 
 // uploads them. A frame the FPGA's hardware encoder already compressed
 // (CAMJPEG) skips the encoders: it goes to sendTask in its own buffer. The loop runs above the core-1 encoder, and its SPI reads
 // wait on interrupts, so the encoder gets the time in between.
-constexpr uint8_t ViewersPacket = 7, CameraStatusPacket = 'S';
+constexpr uint8_t ViewersPacket = 7, QualityPacket = 8, CameraStatusPacket = 'S';
 constexpr size_t StreamHeader = 12, JpegCapacity = 96 * 1024;
-constexpr uint8_t StreamQuality = 60;
+// JPEG quality of the stream until a viewer picks another (website slider).
+// It goes to the FPGA's hardware encoder with every keep-alive and is used by
+// the ESP32's own encoders (raw-stream mode). Lower quality: smaller frames,
+// so a slow upload carries more of them each second.
+#ifndef STREAM_DEFAULT_QUALITY
+#define STREAM_DEFAULT_QUALITY 60
+#endif
+constexpr uint8_t MinStreamQuality = 1, MaxStreamQuality = 100;
+static_assert(STREAM_DEFAULT_QUALITY >= MinStreamQuality && STREAM_DEFAULT_QUALITY <= MaxStreamQuality,
+              "STREAM_DEFAULT_QUALITY out of range");
+std::atomic<uint8_t> streamQuality{STREAM_DEFAULT_QUALITY};   // set by the socket task, read everywhere
 constexpr size_t StreamPsramNeeded = 3 * 1024 * 1024;
-constexpr int StreamBuffers = 3;
+// Frames that may wait to be sent to the relay. When this many are waiting and
+// another arrives from the FPGA, the oldest waiting frame is dropped. Override
+// per board in platformio.ini: -DSTREAM_QUEUE_DEPTH=4
+#ifndef STREAM_QUEUE_DEPTH
+#define STREAM_QUEUE_DEPTH 9
+#endif
+// 1: drop the oldest waiting frame (new); 0: drop the new frame (old behaviour)
+#ifndef STREAM_DROP_OLDEST
+#define STREAM_DROP_OLDEST 1
+#endif
+constexpr int StreamQueueDepth = STREAM_QUEUE_DEPTH;
+static_assert(StreamQueueDepth >= 1 && StreamQueueDepth <= 16, "STREAM_QUEUE_DEPTH out of range");
+// waiting + one being sent + one being read over SPI
+constexpr int StreamBuffers = StreamQueueDepth + 2;
+// Fewest raw buffers worth streaming with (the old fixed count).
+constexpr int MinStreamBuffers = 3;
+// Software JPEG buffers (raw-stream mode, SW5 up): the ESP32's encoders are the
+// limit there (~200 ms a frame), so more would not help.
+constexpr int JpegBuffers = 3;
+int streamRawBuffers;            // raw (200 KB) buffers actually allocated
 // Diagnostics on the USB console every 10 s while streaming.
 struct {
-  uint32_t read, dropped, encoded, encodeMs, sent, sendMs, bytes, hardware;
+  uint32_t read, dropped, evicted, encoded, encodeMs, sent, sendMs, bytes, hardware;
 } streamStats;
 portMUX_TYPE statsLock = portMUX_INITIALIZER_UNLOCKED;
 struct RawFrame { uint8_t* data; uint32_t seq; uint8_t label; };
@@ -95,7 +127,7 @@ QueueHandle_t rawFree, rawFull, jpegFree, jpegFull;
 SemaphoreHandle_t clientMutex;   // client may be used by sendTask: destroy only under it
 bool streamReady;
 uint16_t viewers;                // under mutex
-int reportedCamera = -1;         // under mutex; -1: not reported on this connection
+int reportedCamera = -1;         // under mutex; camera offered | quality << 1; -1: not reported on this connection
 
 uint64_t wallTimeMs() {
   timeval now{};
@@ -211,10 +243,13 @@ void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
 
   xSemaphoreTake(mutex, portMAX_DELAY);
   incoming = part.payload_offset + part.data_len < part.payload_len;
-  if (part.payload_len == 3 && part.payload_offset == 0 && part.data_len == 3 &&
-      static_cast<const uint8_t*>(static_cast<const void*>(part.data_ptr))[0] == ViewersPacket) {
-    const auto* packet = reinterpret_cast<const uint8_t*>(part.data_ptr);
+  const auto* packet = reinterpret_cast<const uint8_t*>(part.data_ptr);
+  const bool shortPacket = part.payload_len == 3 && part.payload_offset == 0 && part.data_len == 3;
+  if (shortPacket && packet[0] == ViewersPacket) {
     viewers = static_cast<uint16_t>((packet[1] << 8) | packet[2]);
+  } else if (shortPacket && packet[0] == QualityPacket) {
+    // serviceStream() reports it to the relay and passes it to the FPGA.
+    streamQuality = std::min(MaxStreamQuality, std::max(MinStreamQuality, packet[1]));
   } else if (part.payload_len == static_cast<int>(sizeof(leasePacket))) {
     receiveLease(part);
   } else if (part.payload_len >= static_cast<int>(HeaderBytes) && part.payload_len <= static_cast<int>(MaxFrameBytes) &&
@@ -277,8 +312,9 @@ void encodeTask(void*) {
     xQueueReceive(rawFull, &raw, portMAX_DELAY);
     xQueueReceive(jpegFree, &out, portMAX_DELAY);
     JpegSink sink{out, 0, false};
+    const uint8_t quality = streamQuality;
     const uint32_t started = millis();
-    const bool ok = fmt2jpg_cb(raw.data, SpiLink::kCameraFrameBytes, 320, 320, PIXFORMAT_RGB565, StreamQuality,
+    const bool ok = fmt2jpg_cb(raw.data, SpiLink::kCameraFrameBytes, 320, 320, PIXFORMAT_RGB565, quality,
                                jpegWrite, &sink) && !sink.overflow && sink.size > 4;
     xQueueSend(rawFree, &raw.data, portMAX_DELAY);
     portENTER_CRITICAL(&statsLock);
@@ -289,7 +325,7 @@ void encodeTask(void*) {
     memcpy(out, "CAM1", 4);
     writeBigEndian(out + 4, raw.seq, 4);
     out[8] = raw.label;
-    out[9] = StreamQuality;
+    out[9] = quality;
     out[10] = out[11] = 0;
     const JpegFrame frame{out, StreamHeader + sink.size, false};
     xQueueSend(jpegFull, &frame, portMAX_DELAY);
@@ -320,21 +356,49 @@ void sendTask(void*) {
   }
 }
 
+// PSRAM the stream leaves for the browser-video slots, which startCloudCamera()
+// allocates after it.
+constexpr size_t StreamPsramReserve = MaxSlots * MaxFrameBytes + PsramReserve;
+
 void startStream() {
   if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < StreamPsramNeeded) return;
-  clientMutex = xSemaphoreCreateMutex();
-  rawFree = xQueueCreate(StreamBuffers, sizeof(uint8_t*));
-  rawFull = xQueueCreate(StreamBuffers, sizeof(RawFrame));
-  jpegFree = xQueueCreate(StreamBuffers, sizeof(uint8_t*));
-  jpegFull = xQueueCreate(2 * StreamBuffers, sizeof(JpegFrame));   // + raw buffers holding hardware JPEGs
-  if (!clientMutex || !rawFree || !rawFull || !jpegFree || !jpegFull) return;
-  for (int i = 0; i < StreamBuffers; ++i) {
-    uint8_t* raw = static_cast<uint8_t*>(heap_caps_malloc(SpiLink::kCameraFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    uint8_t* jpeg = static_cast<uint8_t*>(heap_caps_malloc(JpegCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!raw || !jpeg) return;
-    xQueueSend(rawFree, &raw, 0);
-    xQueueSend(jpegFree, &jpeg, 0);
+  auto allocate = [](size_t bytes) {
+    return static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  };
+  uint8_t* jpeg[JpegBuffers] = {};
+  uint8_t* raw[StreamBuffers] = {};
+  bool ok = true;
+  for (auto& buffer : jpeg) ok = ok && (buffer = allocate(JpegCapacity)) != nullptr;
+  // The first MinStreamBuffers in any case (as before); more only while the
+  // browser-video slots keep their room.
+  int raws = 0;
+  while (ok && raws < StreamBuffers &&
+         (raws < MinStreamBuffers ||
+          heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= SpiLink::kCameraFrameBytes + StreamPsramReserve)) {
+    uint8_t* buffer = allocate(SpiLink::kCameraFrameBytes);
+    if (!buffer) break;
+    raw[raws++] = buffer;
   }
+  ok = ok && raws >= MinStreamBuffers;
+  if (ok) {
+    clientMutex = xSemaphoreCreateMutex();
+    rawFree = xQueueCreate(raws, sizeof(uint8_t*));
+    rawFull = xQueueCreate(raws, sizeof(RawFrame));
+    jpegFree = xQueueCreate(JpegBuffers, sizeof(uint8_t*));
+    jpegFull = xQueueCreate(raws + JpegBuffers, sizeof(JpegFrame));   // every buffer can hold a JPEG
+    ok = clientMutex && rawFree && rawFull && jpegFree && jpegFull;
+  }
+  if (!ok) {
+    for (auto* buffer : jpeg) heap_caps_free(buffer);
+    for (int i = 0; i < raws; ++i) heap_caps_free(raw[i]);
+    Serial.println("[stream] Could not allocate the camera stream buffers.");
+    return;
+  }
+  for (int i = 0; i < raws; ++i) xQueueSend(rawFree, &raw[i], 0);
+  for (auto* buffer : jpeg) xQueueSend(jpegFree, &buffer, 0);
+  streamRawBuffers = raws;
+  Serial.printf("[stream] %d frame buffers, queue depth %d (%s)\n", raws, raws - 2,
+                STREAM_DROP_OLDEST ? "drop oldest" : "drop newest");
   // The Arduino loop (core 1) goes above the core-1 encoder: when an SPI
   // transfer finishes, the loop continues at once.
   vTaskPrioritySet(nullptr, 3);
@@ -342,6 +406,33 @@ void startStream() {
       xTaskCreatePinnedToCore(encodeTask, "camEncode1", 8192, nullptr, 2, nullptr, 1) != pdPASS ||
       xTaskCreatePinnedToCore(sendTask, "camSend", 6144, nullptr, 3, nullptr, 0) != pdPASS) return;
   streamReady = true;
+}
+
+// A frame is starting over SPI and SpiLink has no buffer for it: a free buffer
+// if there is one, else the oldest frame waiting to be sent. sendTask only
+// holds the frame it already received, so this never touches that one. Runs
+// on the Arduino loop inside pumpFrames(), as serviceStream() does.
+uint8_t* streamSink() {
+  uint8_t* buffer;
+  if (xQueueReceive(rawFree, &buffer, 0) == pdTRUE) return buffer;
+#if STREAM_DROP_OLDEST
+  // Only a hardware JPEG holds a 200 KB buffer. A software JPEG (raw-stream
+  // mode, SW5 up) frees none, so evicting it would lose a frame for nothing:
+  // it stays, and the new frame is dropped as before.
+  JpegFrame old;
+  if (xQueuePeek(jpegFull, &old, 0) == pdTRUE && old.rawBuffer && xQueueReceive(jpegFull, &old, 0) == pdTRUE) {
+    if (old.rawBuffer) {
+      portENTER_CRITICAL(&statsLock);
+      streamStats.evicted++;
+      portEXIT_CRITICAL(&statsLock);
+      return old.data;
+    }
+    // sendTask took the frame looked at in between: this next one goes back
+    // in front (there is a queue place for every buffer, so it fits).
+    xQueueSendToFront(jpegFull, &old, 0);
+  }
+#endif
+  return nullptr;                            // nothing to evict: drop the new frame
 }
 
 uint8_t streamLabel(const char* label) {
@@ -354,25 +445,36 @@ uint8_t streamLabel(const char* label) {
 // anyone watches, keep the FPGA sending frames and hand them to encodeTask.
 void serviceStream(SpiLink& link, bool spiReady) {
   if (!streamReady || !spiReady) return;
+  static bool providing;
+  if (!providing) {
+    link.setSinkProvider(streamSink);
+    providing = true;
+  }
   const bool allowed = link.cameraStreamAllowed();      // from the latest status poll
+  const uint8_t wantedQuality = streamQuality;
+  const int status = allowed | wantedQuality << 1;
   xSemaphoreTake(mutex, portMAX_DELAY);
-  const bool report = !disconnected && reportedCamera != static_cast<int>(allowed);
+  const bool report = !disconnected && reportedCamera != status;
   if (report) {
-    const uint8_t packet[4] = {CameraStatusPacket, static_cast<uint8_t>(allowed), 0, 0};
-    if (queueMessage(packet, sizeof(packet))) reportedCamera = allowed;
+    const uint8_t packet[4] = {CameraStatusPacket, static_cast<uint8_t>(allowed), wantedQuality, 0};
+    if (queueMessage(packet, sizeof(packet))) reportedCamera = status;
   }
   const uint16_t watchers = disconnected ? 0 : viewers;
   xSemaphoreGive(mutex);
   if (report) flushOutbox(pdMS_TO_TICKS(5), true);
 
-  // Keep-alive with the viewer count every 500 ms while anyone watches, and
-  // at once whenever the count changes (0 included: the FPGA stops sending
-  // and shows 0 without waiting for the 2 s keep-alive timeout).
-  static int sentWatchers = -1;
+  // Keep-alive with the viewer count and JPEG quality every 500 ms while
+  // anyone watches, and at once whenever either changes (0 viewers included:
+  // the FPGA stops sending and shows 0 without waiting for the 2 s keep-alive
+  // timeout).
+  static int sentWatchers = -1, sentQuality = -1;
   static uint32_t lastRequest;
   const bool due = watchers && allowed && (!lastRequest || millis() - lastRequest > 500);
-  if ((due || watchers != sentWatchers) && link.requestCameraFrames(watchers)) {
+  const bool qualityChanged = watchers && sentQuality != wantedQuality;
+  if ((due || qualityChanged || watchers != sentWatchers) && link.requestCameraFrames(watchers, wantedQuality)) {
+    if (sentQuality != wantedQuality) Serial.printf("[stream] JPEG quality %u\n", static_cast<unsigned>(wantedQuality));
     sentWatchers = watchers;
+    sentQuality = wantedQuality;
     lastRequest = millis() | 1;
   }
   if (!watchers || !allowed) return;
@@ -422,10 +524,12 @@ void serviceStream(SpiLink& link, bool spiReady) {
     streamStats = {};
     portEXIT_CRITICAL(&statsLock);
     if (stats.read) {
-      ESP_LOGE("stream", "10 s: %u frames read from the FPGA (%u hardware JPEG), %u dropped (no buffer), %u encoded (avg %u ms), "
-               "%u sent (avg %u ms, %u bytes)", unsigned(stats.read), unsigned(stats.hardware), unsigned(stats.dropped), unsigned(stats.encoded),
+      ESP_LOGE("stream", "10 s: %u frames read from the FPGA (%u hardware JPEG), %u dropped (no buffer), %u evicted (oldest), "
+               "%u encoded (avg %u ms), %u sent (avg %u ms, %u bytes), quality %u",
+               unsigned(stats.read), unsigned(stats.hardware), unsigned(stats.dropped), unsigned(stats.evicted), unsigned(stats.encoded),
                unsigned(stats.encoded ? stats.encodeMs / stats.encoded : 0), unsigned(stats.sent),
-               unsigned(stats.sent ? stats.sendMs / stats.sent : 0), unsigned(stats.sent ? stats.bytes / stats.sent : 0));
+               unsigned(stats.sent ? stats.sendMs / stats.sent : 0), unsigned(stats.sent ? stats.bytes / stats.sent : 0),
+               unsigned(wantedQuality));
     }
   }
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCameraFrame, watchUrl } from '../src/cameraStream.js';
+import { STREAM_QUALITY, parseCameraFrame, qualityMessage, watchUrl } from '../src/cameraStream.js';
 
 function frame(label, jpeg = [0xff, 0xd8, 1, 2, 0xff, 0xd9]) {
   const bytes = new Uint8Array(12 + jpeg.length);
@@ -72,4 +72,15 @@ test('playout drops the oldest when far behind', async () => {
   assert.ok(dropped.length > 0);
   assert.ok(playout.queue.length <= Playout.MAX_WAITING + 1);
   assert.equal(playout.queue.at(-1), 19);
+});
+
+test('builds the relay message for the stream quality', () => {
+  assert.equal(qualityMessage(60), 'QUALITY 60');
+  assert.equal(qualityMessage('35'), 'QUALITY 35');
+  assert.equal(qualityMessage(42.6), 'QUALITY 43');
+  assert.equal(qualityMessage(0), null);
+  assert.equal(qualityMessage(101), null);
+  assert.equal(qualityMessage('high'), null);
+  assert.ok(STREAM_QUALITY.min >= 1 && STREAM_QUALITY.max <= 100);
+  assert.equal((STREAM_QUALITY.default - STREAM_QUALITY.min) % STREAM_QUALITY.step, 0);
 });

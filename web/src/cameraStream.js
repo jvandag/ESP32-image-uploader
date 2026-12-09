@@ -47,6 +47,18 @@ export function watchUrl(location) {
   return `${local && location.protocol === 'http:' ? 'ws:' : 'wss:'}//${location.host}/api/watch`;
 }
 
+// The stream's JPEG quality, shared by everyone watching. The ESP32 starts at
+// DEFAULT (its STREAM_DEFAULT_QUALITY) and reports the quality in use in each
+// status message (null: firmware with a fixed quality); a viewer's choice goes
+// to the relay as "QUALITY <n>", then to the FPGA's encoder. Lower quality
+// makes each frame smaller, so a slow upload carries more frames per second.
+export const STREAM_QUALITY = { min: 5, max: 95, step: 5, default: 60 };
+
+export function qualityMessage(value) {
+  const quality = Math.round(Number(value));
+  return quality >= 1 && quality <= 100 ? `QUALITY ${quality}` : null;
+}
+
 export const CAMERA_STATES = {
   offline: 'The ESP32 is offline.',
   unsupported: 'The ESP32 firmware does not support the camera stream yet.',

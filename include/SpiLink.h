@@ -85,15 +85,23 @@ class SpiLink {
   static constexpr size_t kCameraFrameBytes = 320 * 320 * 2;
   // Camera mode with streaming allowed (SW13 down), from the last status word.
   bool cameraStreamAllowed() const { return (user_ & 0x0001) && !(user_ & 0x0080) && (user_ & 0x0100); }
-  // Keep-alive with the number of website viewers (0x0480NNNN; the FPGA
-  // shows it on its 7-segment display). 0 stops the frames at once.
-  bool requestCameraFrames(uint16_t viewers) { return exchange(4, 0x04800000u | viewers); }
+  // Keep-alive with the number of website viewers (0x048QNNNN; the FPGA
+  // shows it on its 7-segment display). 0 stops the frames at once. Bits
+  // 16-22 carry the JPEG quality (1-100) for the FPGA's hardware encoder;
+  // 0 leaves the FPGA's own setting. Older FPGA apps ignore those bits.
+  bool requestCameraFrames(uint16_t viewers, uint8_t quality = 0) {
+    return exchange(4, 0x04800000u | (static_cast<uint32_t>(quality & 0x7f) << 16) | viewers);
+  }
   // Buffers (kCameraFrameBytes each) for the next frames, used in order; a
   // frame that arrives with none queued is read and dropped. Queue them
   // ahead: the next frame's header often comes in the same read as the end
   // of the previous frame.
   static constexpr int kFrameQueue = 4;
   bool addFrameSink(uint8_t* buffer);
+  // Called when a camera frame header arrives and no buffer is queued for it.
+  // Return a buffer (kCameraFrameBytes) for the frame, or nullptr to read and
+  // drop the frame. Runs on the task that calls pumpFrames().
+  void setSinkProvider(uint8_t* (*provider)()) { sinkProvider_ = provider; }
   // Read until a frame has arrived or timeoutMs passes.
   bool pumpFrames(uint32_t timeoutMs);
   // The oldest complete frame: its buffer, sequence number and class
@@ -137,6 +145,7 @@ class SpiLink {
   bool waitForSpi_ = false;        // block (interrupt) instead of busy-waiting on transfers
   uint8_t* sinks_[kFrameQueue] = {};   // buffers for the next frames, in order
   int sinkCount_ = 0;
+  uint8_t* (*sinkProvider_)() = nullptr;   // asked for a buffer when no sink is queued
   struct Done { uint8_t* data; uint32_t seq; char label[8]; size_t jpegSize; uint8_t quality;
                 uint8_t info[kFrameInfoBytes]; uint8_t infoSize; };
   Done done_[kFrameQueue] = {};        // complete frames, oldest first

@@ -1,0 +1,99 @@
+diff --git a/sw/apps/final_application.c b/sw/apps/final_application.c
+index 2106cb6..f17d026 100644
+--- a/sw/apps/final_application.c
++++ b/sw/apps/final_application.c
+@@ -281,6 +281,7 @@ static u16  switches(void) { return test_sw_on ? test_sw : MBWB_BIO_getSwitches(
+ #define MBOX_TXTEST         0x03U           /* 0x03NNNNNN: send N test bytes to the ESP32 */
+ #define MBOX_STREAM         0x04U           /* 0x04......: website viewers: camera frames for 2 s */
+ #define MBOX_STREAM_COUNT   0x00800000U     /* 0x0480NNNN: ... and there are NNNN viewers (0: stop) */
++#define MBOX_STREAM_QUALITY(w) (((w) >> 16) & 0x7FU)  /* 0x048QNNNN: Q = JPEG quality 1-100 (0: keep) */
+ #define STATUS_JPEG_VIDEO   0x0002U         /* JPEG frames may carry the video label */
+ #define STATUS_VIDEO        0x0040U         /* RGB565 with the live-video label */
+ #define STATUS_PIPELINE     0x0080U         /* video CRC trailer and LCD counter */
+@@ -709,7 +710,7 @@ static void print_rx_timing(u32 index, u32 total)
+  */
+ #define STREAM_BYTES        (IMG_W * IMG_H * 2U)
+ #define STREAM_KEEP_MS      2000U
+-#define STREAM_QUALITY      60U         /* hardware JPEG quality (the ESP32's encoder uses 60 too) */
++#define STREAM_QUALITY      60U         /* hardware JPEG quality until the ESP32 sends one */
+ static u32  stream_buf[2][IMG_W * IMG_H / 2U] __attribute__((aligned(4)));
+ static bool stream_full[2];             /* captured, not sent yet */
+ static u32  stream_seq_of[2];
+@@ -717,6 +718,10 @@ static int  stream_cls_of[2];
+ static u32  stream_len_of[2];           /* bytes to send */
+ static u32  stream_off_of[2];           /* ... from this byte of the buffer */
+ static bool stream_jpeg_of[2];          /* a JPEG file (else raw RGB565) */
++static u32  stream_q_of[2];             /* ... and its JPEG quality */
++/* JPEG quality for the stream: the website's slider, through the ESP32's
++ * keep-alive (MBOX_STREAM_QUALITY).  A change reloads the encoder's tables. */
++static u32  stream_quality = STREAM_QUALITY;
+ static u32  stream_seq;
+ static int  stx_buf = -1;               /* the buffer being sent, or -1 */
+ static char stx_head[48];
+@@ -734,7 +739,7 @@ static void stream_start_next(void)
+     s_str(&h, stream_jpeg_of[b] ? "CAMJPEG " : "CAMFRAME "); s_uint(&h, stream_seq_of[b]);
+     s_str(&h, " "); s_uint(&h, stream_len_of[b]);
+     s_str(&h, " "); s_str(&h, stream_cls_of[b] >= 0 ? class_names[stream_cls_of[b]] : "none");
+-    if (stream_jpeg_of[b]) { s_str(&h, " "); s_uint(&h, STREAM_QUALITY); }
++    if (stream_jpeg_of[b]) { s_str(&h, " "); s_uint(&h, stream_q_of[b]); }
+     s_str(&h, "\r\n");
+     u32 n = 0U;
+     while (h.buf[n] != 0 && n < sizeof(stx_head)) { stx_head[n] = h.buf[n]; n++; }
+@@ -799,6 +804,7 @@ static void stream_finish(void)
+ static bool jpg_hw;                     /* this bitstream has the encoder */
+ static bool jpg_on;                     /* it encodes the camera for the stream */
+ static u8   jpg_header[MBWB_CAM_JPEG_HEADER_BYTES];
++static u32  jpg_quality;                /* quality of jpg_header and the encoder's tables */
+ static int  jpg_buf = -1;               /* buffer of the frame being read (-1: dropping it) */
+ static u32  jpg_words;                  /* words of that frame read */
+ static u32  jpg_len;                    /* its JPG_LEN once known, else 0 */
+@@ -850,6 +856,7 @@ static void jpeg_drain(void)
+                 stream_off_of[jpg_buf]  = JPG_OFF;
+                 stream_len_of[jpg_buf]  = MBWB_CAM_JPEG_HEADER_BYTES + bytes + 2U;
+                 stream_jpeg_of[jpg_buf] = true;
++                stream_q_of[jpg_buf]    = jpg_quality;
+                 stream_cls_of[jpg_buf]  = cls_verdict;
+                 stream_seq_of[jpg_buf]  = ++stream_seq;
+                 stream_full[jpg_buf]    = true;
+@@ -2429,9 +2436,13 @@ static int stream_free_buffer(void)
+ static void jpeg_control(void)
+ {
+     const bool want = stream_wanted() && stream_hw_jpeg();
++    /* A new quality: stop (the frame being encoded is dropped; finished ones
++     * keep the header they were encoded with) and start with its tables. */
++    if (want && jpg_on && jpg_quality != stream_quality) jpeg_stop();
+     if (want && !jpg_on) {
+         MBWB_CAM_jpegReset();
+-        MBWB_CAM_jpegSetup(STREAM_QUALITY, jpg_header);
++        jpg_quality = stream_quality;
++        MBWB_CAM_jpegSetup(jpg_quality, jpg_header);
+         jpg_buf = -1;
+         jpg_words = jpg_len = 0U;
+         MBWB_CAM_jpegStart(true);
+@@ -3069,7 +3080,7 @@ static void test_state(void)
+                       (rgb_now & 0xFF0000U) ? "red" : "?";
+     xil_printf("@state mode=%s sw=%04x zoom=%lu max=%lu lcd=%s fps10=%lu view=%s cls=%s rate10=%lu "
+                "res=%lu fail=%lu stream=%s viewers=%ld shown=%ld rgb=%s seq=%lu sent=%lu abort=%lu "
+-               "capbad=%lu shots=%lu recov=%lu redo=%lu tp=%u cnn=%u jpg=%s jframes=%lu jdrop=%lu jbad=%lu\r\n",
++               "capbad=%lu shots=%lu recov=%lu redo=%lu tp=%u cnn=%u jpg=%s jq=%lu jframes=%lu jdrop=%lu jbad=%lu\r\n",
+                st, (unsigned)switches(), (unsigned long)cam_zoom, (unsigned long)cam_max_zoom(),
+                cam_lcd_mhz(), (unsigned long)cam_fps10, cv_on ? "cnn" : "camera", cls,
+                (unsigned long)cls_rate10, (unsigned long)cls_results, (unsigned long)cls_fails,
+@@ -3078,7 +3089,7 @@ static void test_state(void)
+                (unsigned long)stream_aborts, (unsigned long)stream_cap_bad, (unsigned long)cam_shots,
+                (unsigned long)cam_recoveries, (unsigned long)cam_wake_redo, cam_tp ? 1U : 0U, cnn_ok ? 1U : 0U,
+                !jpg_hw ? "none" : jpg_on ? "on" : stream_hw_jpeg() ? "ready" : "raw",
+-               (unsigned long)jpg_frames, (unsigned long)jpg_drops, (unsigned long)jpg_bad);
++               (unsigned long)stream_quality, (unsigned long)jpg_frames, (unsigned long)jpg_drops, (unsigned long)jpg_bad);
+ }
+ 
+ static void test_command(const char *c)
+@@ -3218,6 +3229,8 @@ static void image_task(void *unused)
+                 if (mailbox & MBOX_STREAM_COUNT) {
+                     stream_viewers = (s32)(mailbox & 0xFFFFU);
+                     stream_req     = stream_viewers > 0;    /* 0: the last viewer left */
++                    const u32 q = MBOX_STREAM_QUALITY(mailbox);
++                    if (q >= 1U && q <= 100U) stream_quality = q; /* 0: older ESP32 firmware */
+                 } else {
+                     stream_viewers = -1;                    /* older ESP32 firmware */
+                     stream_req     = true;
