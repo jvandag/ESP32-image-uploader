@@ -89,7 +89,7 @@ constexpr size_t StreamHeader = 12, JpegCapacity = 96 * 1024;
 // the ESP32's own encoders (raw-stream mode). Lower quality: smaller frames,
 // so a slow upload carries more of them each second.
 #ifndef STREAM_DEFAULT_QUALITY
-#define STREAM_DEFAULT_QUALITY 60
+#define STREAM_DEFAULT_QUALITY 70
 #endif
 constexpr uint8_t MinStreamQuality = 1, MaxStreamQuality = 100;
 static_assert(STREAM_DEFAULT_QUALITY >= MinStreamQuality && STREAM_DEFAULT_QUALITY <= MaxStreamQuality,
