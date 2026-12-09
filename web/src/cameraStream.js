@@ -52,7 +52,7 @@ export function watchUrl(location) {
 // status message (null: firmware with a fixed quality); a viewer's choice goes
 // to the relay as "QUALITY <n>", then to the FPGA's encoder. Lower quality
 // makes each frame smaller, so a slow upload carries more frames per second.
-export const STREAM_QUALITY = { min: 5, max: 95, step: 5, default: 60 };
+export const STREAM_QUALITY = { min: 5, max: 95, step: 5, default: 70 };
 
 export function qualityMessage(value) {
   const quality = Math.round(Number(value));

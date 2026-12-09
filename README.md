@@ -1,6 +1,6 @@
 # ESP32 animal image uploader
 
-A Svelte 5 / Vite web app hosted directly on an ESP32 using LittleFS. Choose an animal photo, crop a square, select 16-bit RGB565 or 24-bit RGB888, and submit it to an external FPGA CPU over SPI. No ESP32 display, WebSockets, cloud service, or image decoder on the ESP32 is required.
+A Svelte 5 / Vite web app hosted directly on an ESP32 using LittleFS. Choose an animal photo, crop a square, select 16-bit RGB565 or 24-bit RGB888, and submit it to an external FPGA CPU over SPI. The same page also runs from a Cloudflare relay (see *Cloudflare deployment*). Through it, a phone sends photos or live video to the FPGA, and anyone can watch the FPGA's OV5640 camera, which the FPGA JPEG-encodes in hardware. The ESP32 has no display and decodes no images.
 
 Two boards are configured in `platformio.ini`:
 
@@ -8,12 +8,16 @@ Two boards are configured in `platformio.ini`:
 | --- | --- | --- | --- | --- |
 | `adafruit_feather_esp32_v2` (**default**) | Adafruit Feather ESP32 V2 | 8 MB / 2 MB | `partitions.csv` | 33, 19, 5, 21 |
 | `esp32s3_n16r8` | ESP32-S3-WROOM-1 N16R8, the FPGA project's board | 16 MB / 8 MB octal | `partitions_16MB.csv` | 10, 11, 12, 13 |
+| `esp32s3_idf` (**used for the FPGA demo**) | same S3, Arduino-ESP32 2.0.17 built as an ESP-IDF 4.4.7 component | same | same | same |
+| `esp32s3_readbench` | same S3, FPGA → ESP32 read-throughput test build | same | same | same |
+
+**`esp32s3_idf`** exists so `sdkconfig.defaults` can set lwIP: a 32 KB TCP receive window and a **32 KB send buffer** (the prebuilt SDK has 5,760 bytes, which held cloud video to ~125 KB/s). Keep the send buffer at 32 KB: at 16 KB each ~9 KB camera frame waited ~200 ms for a delayed ACK and the camera stream fell from ~26 to ~5 fps. Its `Serial` is on the S3's native USB port (`ARDUINO_USB_CDC_ON_BOOT=1`, TX timeout 1 ms: a 0 ms timeout makes Arduino 2.0.17's `HWCDC::write()` block until a host reads the port). esptool 4.8.1 resets the board into download mode over that port, so `pio run -e esp32s3_idf -t upload` needs no BOOT/RESET buttons. It needs `intelhex` in PlatformIO's Python.
 
 `default_envs` keeps a plain `pio run` / **Upload** on the Feather. Select the S3 explicitly, either with `-e esp32s3_n16r8` (or `--environment esp32s3_n16r8` for the scripts), or in VS Code with the status-bar environment picker or the `esp32s3_n16r8` sidebar tasks. Don't copy the S3's GPIO10–13 mapping onto a classic ESP32, where GPIO6–11 are flash pins.
 
 ## JPEG uploads
 
-After confirming the crop, enable **JPEG compression** and select a quality from 1% to 100%. The default is 95%. The browser uses a locally bundled MozJPEG WebAssembly encoder to produce a 320 x 320, 8-bit baseline sequential JPEG with 4:2:0 chroma subsampling and standard quality scaling. The ESP32 requires a receiver advertising JPEG support (`USER & 0x0020`), such as the final project's updated `ddr2_test` MicroBlaze app.
+After confirming the crop, enable **JPEG compression** and select a quality from 1% to 100%. The default is 95%. The browser uses a locally bundled MozJPEG WebAssembly encoder to produce a 320 x 320, 8-bit baseline sequential JPEG with 4:2:0 chroma subsampling and standard quality scaling. The ESP32 requires a receiver advertising JPEG support (`USER & 0x0020`), such as the final project's `final_application` MicroBlaze app.
 
 JPEG uses `POST /api/image?format=jpeg&bytes=<count>&animal=<id>` with the compressed file in the usual multipart `image` field. The ESP32 sends mailbox `0x02IILL4A`, the ASCII magic `JPEG`, a little-endian 32-bit length, the JPEG file, and zero padding to a four-byte boundary. The CRC and receipt count cover the entire stream. The FPGA hardware decoder supplies the CNN downscaler and LCD frame from that single transfer. The FPGA reports a normal `IMAGE` receipt after validation and decode, or `JPEG ERROR <index>` on rejection. Both raw formats retain their existing API and SPI framing.
 
@@ -99,27 +103,27 @@ Defaults for the **Feather ESP32 V2 → Nexys A7 Pmod JB**:
 
 Power each board through its own USB connection and share ground. Do not connect Pmod VCC to the ESP32. The ATTN wire is optional and unused: this firmware polls the status header and drains replies every 50 ms while idle.
 
-For the **ESP32-S3 N16R8** (`esp32s3_n16r8` environment), the wiring is the FPGA project's existing Pmod JB wiring:
+For the **ESP32-S3 N16R8** (`esp32s3_n16r8` / `esp32s3_idf`), the wiring is the FPGA project's. The ESP32 moved from Pmod JB to **Pmod JD** on 2026-12-04 with the same pin numbers:
 
-| Signal | ESP32-S3 GPIO | Pmod JB |
+| Signal | ESP32-S3 GPIO | Pmod JD |
 | --- | --- | --- |
-| CS# | 10 | JB4 |
-| MOSI | 11 | JB10 |
-| SCLK | 12 | JB3 |
-| MISO | 13 | JB9 |
-| IO2 (quad, WP) | 14 | JB8 |
-| IO3 (quad, HD) | 21 (9 preferred) | JB2 |
-| GND | GND | JB5 or JB11 |
+| CS# | 10 | JD4 |
+| MOSI | 11 | JD10 |
+| SCLK | 12 | JD3 |
+| MISO | 13 | JD9 |
+| IO2 (quad, WP) | 14 | JD8 |
+| IO3 (quad, HD) | 21 (9 preferred) | JD2 |
+| GND | GND | JD5 or JD11 |
 
 IO2/IO3 are only needed for quad writes (FPGA `wb_esp_spi` v2.0). GPIO9 is the S3's IO_MUX pin for HD. On GPIO21, which is the current wiring, ESP-IDF routes the whole SPI bus through the GPIO matrix. That works at 20 MHz but has a slower MISO input path. After moving the wire, set `-DFPGA_PIN_IO3=9`. Removing both IO lines from `platformio.ini` builds a single-line-only firmware.
 
-Either USB port can flash the S3. The native USB port (Espressif VID 303A) sometimes needs BOOT + RST to enter download mode. The serial log (`Serial`, including the `[spi]` lines) comes out on the COM/UART port (CH343).
+Either USB port can flash the S3. The native USB port (Espressif VID 303A) sometimes needs BOOT + RST to enter download mode. With `esp32s3_n16r8` the serial log (`Serial`, including the `[spi]` lines) comes out on the COM/UART port (CH343); with `esp32s3_idf` it is on the native USB port.
 
 Pins and clock can be overridden using `-DFPGA_PIN_CS=...`, `-DFPGA_PIN_MOSI=...`, `-DFPGA_PIN_SCLK=...`, `-DFPGA_PIN_MISO=...`, `-DFPGA_PIN_IO2=...`, `-DFPGA_PIN_IO3=...` and `-DFPGA_SPI_HZ=...` in PlatformIO `build_flags`; the `esp32s3_n16r8` environment does exactly that (20 MHz, quad pins set). Defaults are SPI mode 0, MSB first, 10 MHz, no quad pins. Keep the FPGA link at or below 20 MHz (the receiver allows 25 MHz).
 
 ## Required FPGA update for 24-bit images
 
-> **Status in the FPGA project:** this change is already merged into `sw/apps/test_mbwb_esp_image_freertos.c` on the `ddr2_integration` branch (2026-11-28). It was merged by hand, because that branch's receive loop had changed since `91f328b` and the patch no longer applies cleanly. With that branch, just rebuild the Vitis app `ddr2_test`; there's nothing to apply. The instructions below are for checkouts of the older `integration` branch.
+> **Historical.** The FPGA project's `final_application` accepts RGB565, RGB888 and JPEG; nothing below needs applying. This change was first merged into `sw/apps/test_mbwb_esp_image_freertos.c` on the `ddr2_integration` branch (2026-11-28). It was merged by hand, because that branch's receive loop had changed since `91f328b` and the patch no longer applies cleanly. With that branch, just rebuild the Vitis app `ddr2_test`; there's nothing to apply. The instructions below are for checkouts of the older `integration` branch.
 
 The original FPGA receiver accepts **only 320×320 RGB565**. This repository includes [fpga/receiver-rgb888.patch](fpga/receiver-rgb888.patch), extending its MicroBlaze application to accept RGB565 and RGB888 while preserving the existing SPI transport and legacy 16-bit sender. No RTL/bitstream change is needed for the extension.
 
@@ -195,7 +199,7 @@ For laptop camera streaming, connect the laptop to the ESP32 and open `http://lo
 
 Video frames use `POST /api/image?mode=video&depth=16` with the usual multipart `image` field. The ESP32 requires FPGA capability bit `0x0040` and sends the RGB565 image mailbox with label `0xFF`. FPGA capability bit `0x0080` enables depth selector `0x80`, which adds a four-byte little-endian CRC-32 trailer to the SPI payload. `IMAGE` confirms validation and classification, while `VIDEO ERROR <index>` indicates failure. The ESP32 exposes the rolling LCD completion counter from `USER[15:8]` as `videoDisplayed` in status and video receipts. The browser samples that counter while streaming, so the last receipt may precede the last LCD completion. With a receiver advertising only `0x0040`, the ESP32 uses selector `0x00` and the receipt follows drawing.
 
-Enable **JPEG compression** in **Video mode** to set the quality from 1% to 100% (default 95%). The browser JPEG-encodes the same square frames and the FPGA decodes them before preparing CNN input. The local uploader sends `POST /api/image?mode=video&format=jpeg&bytes=<count>` and the cloud uploader sends JPEG frames through its WebSocket. JPEG video uses the JPEG mailbox with the live-video label `0xFF`, the same length header and padding, and requires FPGA capability `0x0002`. Rebuild `ddr2_test`, reflash the ESP32, and update the frontend before enabling it. With compression off, video uses uncompressed RGB565.
+Enable **JPEG compression** in **Video mode** to set the quality from 1% to 100% (default 95%). The browser JPEG-encodes the same square frames and the FPGA decodes them before preparing CNN input. The local uploader sends `POST /api/image?mode=video&format=jpeg&bytes=<count>` and the cloud uploader sends JPEG frames through its WebSocket. JPEG video uses the JPEG mailbox with the live-video label `0xFF`, the same length header and padding, and requires FPGA capability `0x0002`. It needs `final_application` (or the earlier `ddr2_test`) on the FPGA. With compression off, video uses uncompressed RGB565.
 
 ```powershell
 # From web/:
@@ -215,7 +219,7 @@ The browser tests use installed Microsoft Edge and exercise desktop and mobile l
 
 The Cloudflare build serves the photo uploader and live camera page through a WebSocket relay for one ESP32 and one browser at a time. The ESP32 joins an internet-connected Wi-Fi network and grants permission for one browser session. In **Picture mode**, crop the image and choose JPEG with adjustable quality, or disable JPEG to use RGB565 or RGB888. **Video mode** sends one 320 × 320 JPEG or RGB565 frame at a time after each matching FPGA receipt. The preview stays on when the ESP32 is unavailable. Use **Retry ESP32 connection** to start sending without reopening the camera. The relay releases permission when the browser stops, disconnects, or reaches 15 minutes. Local uploads are paused while the ESP32 holds a hosted session.
 
-Photo uploads show JPEG encode time when enabled, SPI payload transfer, FPGA preparation, CNN input loading and classification, and the total from sending the image to receiving the prediction or error. The LCD duration appears separately after the display finishes and never changes the total. Hosted one-way network times are estimates based on a clock sample from Cloudflare and the ESP32's synchronized clock. FPGA preparation and CNN input writes can overlap SPI receive, so the stage measurements should not be added to calculate the total. The CNN timing includes measured software input writes. Hardware downscaler input writes overlap SPI receive. Live video reports the per-frame prediction timings and the LCD completion rate because queued video frames can be replaced before display. Rebuild `ddr2_test` to get the FPGA timing fields.
+Photo uploads show JPEG encode time when enabled, SPI payload transfer, FPGA preparation, CNN input loading and classification, and the total from sending the image to receiving the prediction or error. The LCD duration appears separately after the display finishes and never changes the total. Hosted one-way network times are estimates based on a clock sample from Cloudflare and the ESP32's synchronized clock. FPGA preparation and CNN input writes can overlap SPI receive, so the stage measurements should not be added to calculate the total. The CNN timing includes measured software input writes. Hardware downscaler input writes overlap SPI receive. Live video reports the per-frame prediction timings and the LCD completion rate because queued video frames can be replaced before display. `final_application` supplies the FPGA timing fields.
 
 ### Deploy the `prod` branch
 
@@ -229,9 +233,23 @@ The checked-in [Wrangler configuration](wrangler.jsonc) sets `PUBLIC_CAMERA` to 
 ### Configure the ESP32
 
 1. Configure station Wi-Fi and Cloudflare in the same Git-ignored `include/secrets.h`. Use `include/secrets.example.h` as a template. Set `CLOUD_URL` to `wss://camera.example.com/api/device`, set `CLOUD_DEVICE_TOKEN` to the Worker `DEVICE_TOKEN`, and set `CLOUD_ROOT_CA` to the PEM root CA that validates the certificate served at that hostname. Use the root from the issuing CA's repository. Check the live certificate chain because the issuer can vary by hostname. Uncomment `#define ESP32_CLOUD_CAMERA_ENABLED 1` once configured. The ESP32 synchronizes its clock using NTP before opening the TLS connection.
-2. Rebuild and upload the firmware for your board. The Worker requires firmware with support for hosted photo uploads and session permission. With the current `ddr2_test` MicroBlaze app running, check for `[cloud] connected` in the ESP32's 115200-baud serial log. From a phone on cellular, open the HTTPS hostname, enter the camera access key if prompted, and select **Start video**. Check that a prediction appears and the FPGA LCD follows the camera. Start from a second phone while the first is streaming and verify that it reports the ESP32 is in use.
+2. Rebuild and upload the firmware for your board. The Worker requires firmware with support for hosted photo uploads and session permission. With `final_application` running on the FPGA, check for `[cloud] connected` in the ESP32's 115200-baud serial log. From a phone on cellular, open the HTTPS hostname, enter the camera access key if prompted, and select **Start video**. Check that a prediction appears and the FPGA LCD follows the camera. Start from a second phone while the first is streaming and verify that it reports the ESP32 is in use.
 
 For a local Cloudflare bundle check, run `npm run build:cloud --prefix web` followed by `npm run deploy:cloud --prefix web -- --dry-run`.
+
+### Watching the FPGA camera (`/api/watch`)
+
+In camera mode (FPGA SW15 up, SW14 down) anyone can open the watch page; the relay accepts up to 20 viewers. While at least one viewer is connected, the ESP32 sends the FPGA a keep-alive and the current viewer count (mailbox `0x04`/`0x0480NNNN`; the count shows on the FPGA's 7-segment display). It reads the FPGA's frames with quad SPI reads and forwards them unchanged:
+
+- The FPGA encodes each 320×320 frame in hardware (`jpeg_enc.sv`) and sends a `CAMJPEG <seq> <len> <class> <quality> ...` line, then the file. The rest of the line describes the LCD's bands: verdict, the four scores, zoom, CNN time, results/s and flags. With FPGA SW5 up it sends raw RGB565 (`CAMFRAME`) instead, and the ESP32 encodes it (~7.6 fps).
+- The device sends the relay `CAM1` frames (12-byte header; byte 10 = length of the LCD info ahead of the JPEG, 0 from older FPGA apps). The relay sends each frame to every viewer that has acknowledged its earlier ones, with a window of 12, so a slow viewer skips frames instead of falling behind.
+- The viewer page plays frames out on its own clock (one average interval apart, the oldest dropped past four waiting) and draws the LCD's bands around the picture.
+- **JPEG quality slider** (5–95%, default 70 = `STREAM_DEFAULT_QUALITY`): any viewer can set it, and it applies to everyone. It goes from the relay to the ESP32 (packet `[8, q, 0]`), then to the FPGA in the keep-alive (`0x048QNNNN`, bits 16–22), where `final_application` reloads the encoder's tables. The ESP32 also uses it for its own encoder (SW5 up). Older firmware and FPGA apps ignore it.
+- **Drop oldest:** when the upload falls behind, the ESP32 drops the oldest frame waiting to be sent, not the new one (`STREAM_QUEUE_DEPTH=9`, `STREAM_DROP_OLDEST=1`; up to 11 PSRAM frame buffers). The 10 s `[stream]` log counts "evicted (oldest)".
+
+Measured 2026-12-07: **~26 fps** to viewers (hardware JPEG, ~9 KB frames). In the ESP32's `[stream]` log line, `sent (avg ~10 ms)` is healthy. Hundreds of ms means the TCP send buffer is too small (see `esp32s3_idf` above).
+
+Browser video to the FPGA also runs on a clock: the sender captures at the receipt rate and keeps the device window (up to 12 frames) full less one. It reaches **~18.5 fps** at 14 KB frames, limited by the FPGA handling one frame at a time.
 
 ### WebRTC compatibility
 
