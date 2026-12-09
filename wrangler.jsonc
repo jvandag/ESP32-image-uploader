@@ -4,6 +4,9 @@
   "main": "cloud/worker.js",
   "compatibility_date": "2025-09-01",
   "vars": { "PUBLIC_CAMERA": "true" },
+  // PR previews (`wrangler preview`): require the camera access key, which
+  // previews do not have, so a preview can never drive the real ESP32.
+  "previews": { "vars": { "PUBLIC_CAMERA": "false" } },
   "assets": { "directory": "./cloud/dist", "run_worker_first": ["/api/*"] },
   "durable_objects": { "bindings": [{ "name": "CAMERA", "class_name": "CameraRelay" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CameraRelay"] }]

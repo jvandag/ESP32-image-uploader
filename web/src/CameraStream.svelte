@@ -1,6 +1,6 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
-  import { CAMERA_STATES, CLASSES, Playout, parseCameraFrame, watchUrl } from './cameraStream.js';
+  import { CAMERA_STATES, CLASSES, Playout, STREAM_QUALITY, parseCameraFrame, qualityMessage, watchUrl } from './cameraStream.js';
 
   let socket;
   let retry;
@@ -11,6 +11,11 @@
   let camera = $state('connecting');
   let error = $state('');
   let fps = $state(0);
+  // JPEG quality: the ESP32's setting (null: fixed by older firmware), the
+  // slider's value, and the quality of the frame on screen (the FPGA's own).
+  let quality = $state(null);
+  let chosen = $state(STREAM_QUALITY.default);
+  let frameQuality = $state(null);
   let frames = 0;
   let queuedSeq = 0;
   let windowStart = performance.now();
@@ -25,6 +30,7 @@
     image = frame.url;
     label = frame.label ?? '';
     lcd = frame.lcd;
+    frameQuality = frame.quality;
     frames++;
     const now = performance.now();
     if (now - windowStart >= 1000) {
@@ -58,6 +64,10 @@
         const message = JSON.parse(event.data);
         if (message.error) error = message.error;
         if (message.viewers !== undefined) viewers = message.viewers;
+        if (message.quality !== undefined) {
+          quality = message.quality;
+          if (quality) chosen = quality;   // someone (maybe another viewer) changed it
+        }
         if (message.camera) {
           camera = message.camera;
           if (camera !== 'live') {
@@ -81,7 +91,7 @@
         // (A much lower one means the FPGA started counting again.)
         if (frame.seq <= queuedSeq && queuedSeq - frame.seq < 100) { URL.revokeObjectURL(url); return; }
         queuedSeq = frame.seq;
-        const dropped = playout.push({ url, label: frame.label, lcd: frame.lcd }, performance.now());
+        const dropped = playout.push({ url, label: frame.label, lcd: frame.lcd, quality: frame.quality }, performance.now());
         for (const old of dropped) URL.revokeObjectURL(old.url);
       };
       loaded.src = url;
@@ -91,6 +101,13 @@
       camera = 'connecting';
       retry = setTimeout(connect, 3000);
     };
+  }
+
+  // Sent when the slider is released (or moved with the keyboard); the ESP32
+  // confirms by reporting the new quality to every viewer.
+  function sendQuality() {
+    const message = qualityMessage(chosen);
+    if (message && socket?.readyState === WebSocket.OPEN) socket.send(message);
   }
 
   // The FPGA's LCD around the picture (320x480: 80 px bands above and below
@@ -154,8 +171,17 @@
     {#if CAMERA_STATES[camera]}<p class="status" role="status">{CAMERA_STATES[camera]}</p>{/if}
     {#if camera === 'live' && !image}<p class="status" role="status">Waiting for the first frame…</p>{/if}
     {#if image && label}<p class="status">FPGA sees <strong class="prediction">{label}</strong></p>{/if}
-    {#if image}<p class="status">{fps.toFixed(1)} frames per second</p>{/if}
+    {#if image}<p class="status">{fps.toFixed(1)} frames per second{#if frameQuality} · JPEG quality {frameQuality}%{/if}</p>{/if}
     {#if viewers}<p class="hint">{viewers} {viewers === 1 ? 'person' : 'people'} watching</p>{/if}
+    {#if quality}
+      <label for="stream-quality">Stream JPEG quality <span>{chosen}%</span></label>
+      <input id="stream-quality" type="range" min={STREAM_QUALITY.min} max={STREAM_QUALITY.max}
+             step={STREAM_QUALITY.step} bind:value={chosen} onchange={sendQuality} />
+      <p class="hint">Lower quality makes each frame smaller, so more frames per second get through a slow
+        connection. The setting applies to everyone watching.</p>
+    {:else if camera === 'live'}
+      <p class="hint">This ESP32 firmware streams at a fixed JPEG quality.</p>
+    {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </section>
 

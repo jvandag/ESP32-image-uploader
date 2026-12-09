@@ -23,7 +23,12 @@ const MAX_WINDOW = 12;
 // any that pile up, so a bigger window costs no on-screen delay.
 const MAX_VIEWERS = 20;
 const VIEWER_WINDOW = 12;
-const VIEWERS_PACKET = 7, CAMERA_STATUS = 0x53;
+// Any viewer may set the stream's JPEG quality ("QUALITY <1-100>"): lower
+// quality means smaller frames, so a slow upload carries more of them. The
+// device reports the quality in use in its camera status packet (0 from
+// firmware without the setting), and every viewer is told.
+const VIEWERS_PACKET = 7, QUALITY_PACKET = 8, CAMERA_STATUS = 0x53;
+const QUALITY_MESSAGE = /^QUALITY (\d{1,3})$/;
 const STREAM_HEADER = 12;
 function deviceWindow(headers) {
   if (headers.get('X-Camera-Protocol') === '3') return 1;
@@ -127,7 +132,7 @@ export class CameraRelay extends DurableObject {
     const device = this.socket('device');
     const state = device?.deserializeAttachment();
     if (state?.protocol >= 5) device.send(viewersPacket(viewers.length));
-    const status = JSON.stringify({ viewers: viewers.length, camera: this.cameraState(state) });
+    const status = JSON.stringify({ viewers: viewers.length, camera: this.cameraState(state), quality: state?.quality ?? null });
     for (const viewer of viewers) viewer.send(status);
   }
 
@@ -222,6 +227,13 @@ export class CameraRelay extends DurableObject {
     const sender = socket.deserializeAttachment();
     if (sender?.role === 'viewer') {
       if (message === 'ACK') this.inflight.set(sender.connection, Math.max(0, (this.inflight.get(sender.connection) ?? 0) - 1));
+      const quality = typeof message === 'string' ? Number(message.match(QUALITY_MESSAGE)?.[1]) : NaN;
+      if (quality >= 1 && quality <= 100) {
+        const device = this.socket('device');
+        const state = device?.deserializeAttachment();
+        // Only firmware that reported a quality understands the packet.
+        if (state?.quality && state.quality !== quality) device.send(new Uint8Array([QUALITY_PACKET, quality, 0]).buffer);
+      }
       return;
     }
     if (socket.readyState !== WebSocket.OPEN || socket !== this.socket(sender.role)) return;
@@ -267,7 +279,8 @@ export class CameraRelay extends DurableObject {
       return;
     }
     if (message instanceof ArrayBuffer && message.byteLength === 4 && new Uint8Array(message)[0] === CAMERA_STATUS) {
-      socket.serializeAttachment({ ...sender, camera: new Uint8Array(message)[1] === 1 });
+      const [, camera, quality] = new Uint8Array(message);
+      socket.serializeAttachment({ ...sender, camera: camera === 1, quality: quality || null });
       this.viewersChanged();
       return;
     }
