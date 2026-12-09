@@ -330,6 +330,11 @@ void SpiLink::handleLine() {
       binSeq_ = seq;
       memcpy(binLabel_, label, sizeof(binLabel_));
       binDst_ = nullptr;
+      // No buffer queued: ask for one (the owner may free its oldest waiting
+      // frame), while the complete frames leave room for this one.
+      if (!sinkCount_ && sinkProvider_ && doneCount_ < kFrameQueue) {
+        if (uint8_t* buffer = sinkProvider_()) sinks_[sinkCount_++] = buffer;
+      }
       if (sinkCount_) {
         binDst_ = sinks_[0];
         for (int i = 1; i < sinkCount_; ++i) sinks_[i - 1] = sinks_[i];
