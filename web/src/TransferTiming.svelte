@@ -1,5 +1,9 @@
 <script>
+  // Table of where the time went for one upload/frame.  `timing` comes from
+  // the receipt (cloudCamera.js or the local upload); rows whose value is
+  // missing are skipped, except the LCD row while it is still pending.
   let { timing } = $props();
+  // [field in timing, label], in the order the stages happen.
   const rows = [
     ['compressionMs', 'JPEG compression'],
     ['uploadMs', 'Browser to ESP32 (estimated)'],

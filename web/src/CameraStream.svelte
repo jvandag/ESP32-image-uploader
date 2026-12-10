@@ -1,9 +1,14 @@
 <script>
+  // "FPGA camera" page: watch the live stream from the board's OV5640 camera.
+  // Frames arrive over the relay's /api/watch WebSocket (see cameraStream.js
+  // for the format), are decoded, paced by Playout, and drawn inside an SVG
+  // copy of the board's 320x480 LCD, including the text the FPGA shows
+  // around the picture.  Reconnects every 3 s if the socket closes.
   import { onDestroy, onMount } from 'svelte';
   import { CAMERA_STATES, CLASSES, Playout, STREAM_QUALITY, parseCameraFrame, qualityMessage, watchUrl } from './cameraStream.js';
 
   let socket;
-  let retry;
+  let retry;   // reconnect timer
   let image = $state('');
   let label = $state('');
   let lcd = $state(null);
@@ -25,6 +30,7 @@
   let animation;
   let lastRefresh = 0, refreshMs = 1000 / 60;
 
+  // Put a frame on screen and update the frames-per-second estimate (1 s windows).
   function show(frame) {
     if (image) URL.revokeObjectURL(image);
     image = frame.url;
@@ -40,6 +46,7 @@
     }
   }
 
+  // Runs every display refresh: show the next frame when Playout says it is due.
   function refresh(now) {
     animation = requestAnimationFrame(refresh);
     // the screen's refresh interval (60, 120 Hz ...), for the clock's rounding
@@ -83,7 +90,8 @@
       const url = URL.createObjectURL(new Blob([frame.jpeg], { type: 'image/jpeg' }));
       const loaded = new Image();
       // Acknowledge once the frame can be shown: the relay sends a viewer at
-      // most two unacknowledged frames, so a slow connection skips frames.
+      // most VIEWER_WINDOW (cloud/worker.js) unacknowledged frames, so a slow
+      // connection skips frames.
       loaded.onload = loaded.onerror = () => {
         if (socket?.readyState === WebSocket.OPEN) socket.send('ACK');
         // The ESP32 compresses two frames at once, so one can overtake the
@@ -119,6 +127,8 @@
     const shown = text.slice(0, Math.floor(w / (8 * scale)));
     return { x: x + w / 2, y: y + h / 2, text: shown, width: 8 * scale * shown.length, color, size: 14 * scale };
   }
+  // Text drawn in the LCD bands above (y 0-80) and below (y 400-480) the
+  // picture, mirroring final_application's camera-mode screen.
   const bands = $derived.by(() => {
     if (!image) return [];
     const top = 0, bottom = 400, half = 160;

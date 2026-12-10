@@ -1,4 +1,11 @@
 <script>
+  // "Live video": stream this device's camera to the FPGA, which shows each
+  // frame on its LCD and classifies it.  Two transports:
+  //   hosted (public website): WebSocket via the Cloudflare relay
+  //     (cloudCamera.js), several frames in flight;
+  //   local (page served by the ESP32 itself): one HTTP POST /api/image per frame.
+  // Each frame is centre-cropped to 320x320 and sent as JPEG (if the FPGA app
+  // supports it) or raw RGB565.  A session ends after CAMERA_SESSION_MS.
   import { onDestroy } from 'svelte';
   import TransferTiming from './TransferTiming.svelte';
   import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE, defaultCameraFacing } from './cameraSession.js';
@@ -7,6 +14,7 @@
 
   const FPS_WINDOW_FRAMES = 30;
 
+  // hosted: use the relay; requiresAccessKey: null = unknown yet (config not loaded).
   let { hosted = false, requiresAccessKey = null, accessKey = '' } = $props();
 
   let video;
@@ -32,6 +40,7 @@
   let quality = $state(75);
   let facing = $state(defaultCameraFacing());
 
+  // Drop the transport (the camera keeps running so "retry" can reconnect).
   function disconnect(errorMessage) {
     connection?.abort();
     connection = undefined;
@@ -39,6 +48,7 @@
     error = errorMessage;
   }
 
+  // End everything: transport, pending frame callback, camera and preview.
   function stop() {
     clearTimeout(sessionTimer);
     session?.abort();
@@ -53,6 +63,8 @@
     starting = running = previewing = false;
   }
 
+  // Open the camera, start the session timer and the preview, then begin
+  // transmitting.
   async function start() {
     if (!navigator.mediaDevices?.getUserMedia) {
       error = 'Open the camera page over HTTPS or on localhost to use the camera.';
@@ -110,6 +122,7 @@
     }
   }
 
+  // Connect the transport and run the send loop until stopped or an error.
   async function transmit(canvas, context, cameraSignal, expiresAt, expireSession) {
     const token = requiresAccessKey ? accessKey.trim() : '';
     if (hosted && (requiresAccessKey === null || (requiresAccessKey && !/^[a-f0-9]{64}$/.test(token)))) {
@@ -162,6 +175,7 @@
         paceScale = Math.min(1.5, Math.max(0.7, paceScale * (1 + 0.02 * (inFlight - paceInFlight))));
       }
 
+      // Call sendFrame on the next new camera frame (or display refresh).
       function nextFrame() {
         if (waitingForFrame) return;
         waitingForFrame = true;
@@ -180,6 +194,9 @@
         }
       }
 
+      // Capture, encode and send one frame if the window and the pacing clock
+      // allow; it re-arms itself so the next frame is prepared while this one
+      // travels.
       async function sendFrame() {
         if (signal.aborted || capturing || inFlight >= maxInFlight) return;
         if (Date.now() >= expiresAt) { expireSession(); return; }
@@ -237,6 +254,7 @@
           finally { inFlight -= 1; }
           if (signal.aborted) return;
           timing = { ...(result?.timing ?? { ...result, totalMs: performance.now() - frameStarted }), compressionMs };
+          // The FPGA app cannot decode JPEG video: fall back to RGB565 for good.
           if (compressed && !result?.ok && result?.code === 'jpeg-video-unsupported') {
             rgbOnly = true;
             void sendFrame();

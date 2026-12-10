@@ -52,11 +52,15 @@ size_t uploadBytes = 0, expectedBytes = 0;
 // Animal IDs follow the receiver: bird=0, cat=1, dog=2, horse=3.
 int uploadDepth = 0, uploadAnimal = 0;
 bool uploadJpeg = false;
+// HTTP receive timing (micros) reported back to the page.
 uint32_t receiveStartedUs = 0, receivedUs = 0;
 // started distinguishes the first file from an invalid second file in a POST;
 // complete becomes true only after the final file chunk has the exact length.
 bool uploadComplete = false, uploadStarted = false;
 String uploadError;
+// LCD drawing time of the last local photo upload: the page polls
+// /api/lcd-timing?id=localDisplayId until the FPGA reports it for image
+// localDisplayIndex.
 uint32_t localDisplayId;
 uint8_t localDisplayIndex;
 bool localDisplayPending;
@@ -80,6 +84,7 @@ void failUpload(const char* error) {
   uploadPixels = nullptr;
 }
 
+// Allocate the receive buffer for the announced payload size.
 void allocatePayload() {
   // Each pixel occupies 2 bytes (RGB565) or 3 bytes (RGB888). Prefer external
   // PSRAM to keep internal memory available for Wi-Fi and DMA. A sufficiently
@@ -89,6 +94,8 @@ void allocatePayload() {
   if (!uploadPixels) failUpload("Insufficient memory. Enable PSRAM or select 16-bit color.");
 }
 
+// The last file chunk arrived: check the exact length and, for JPEG, the
+// SOI (FF D8) and EOI (FF D9) markers.
 void completeUpload() {
   receivedUs = micros();
   uploadComplete = uploadPixels && uploadBytes == expectedBytes && !uploadError.length();
@@ -404,6 +411,7 @@ static void readBench() {
 }
 #endif
 
+// Arduino main loop: HTTP requests, the cloud relay, and FPGA status polls.
 void loop() {
 #ifdef FPGA_READ_BENCH
   readBench();

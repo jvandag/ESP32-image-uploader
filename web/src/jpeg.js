@@ -1,7 +1,11 @@
+// Browser-side JPEG encoding for the FPGA's hardware decoder (MozJPEG in
+// WebAssembly).  Output is restricted to what the decoder supports: baseline,
+// Huffman coded, 4:2:0 chroma, no restart markers, one table per DQT segment.
 import encode, { init } from '@jsquash/jpeg/encode.js';
 import wasmUrl from '@jsquash/jpeg/codec/enc/mozjpeg_enc.wasm?url';
 import { cropCanvas, OUTPUT_SIZE } from './image.js';
 
+// Promise for the one-time WASM load (shared by all callers).
 let encoder;
 async function loadEncoder() {
   const response = await fetch(wasmUrl);
@@ -10,6 +14,9 @@ async function loadEncoder() {
   await init(await WebAssembly.compile(await response.arrayBuffer()));
 }
 
+// Rewrite MozJPEG's output into a form the FPGA decoder accepts: walk the
+// marker segments up to SOS (start of scan), copying each one, but split a
+// DQT that holds several tables into one DQT per table.
 function fpgaJpegBlob(encoded) {
   const bytes = new Uint8Array(encoded);
   const parts = [bytes.subarray(0, 2)]; // SOI
@@ -39,11 +46,13 @@ function fpgaJpegBlob(encoded) {
   throw new Error('Could not prepare the JPEG for the FPGA.');
 }
 
+// Crop/scale an image to the 320x320 upload size and JPEG-encode it.
 export async function prepareJpeg(image, crop, quality) {
   const { context } = cropCanvas(image, crop);
   return encodeJpegFrame(context.getImageData(0, 0, OUTPUT_SIZE, OUTPUT_SIZE), quality);
 }
 
+// Encode 320x320 ImageData; returns the FPGA-ready Blob and the time taken.
 export async function encodeJpegFrame(data, quality) {
   encoder ??= loadEncoder().catch(error => {
     encoder = undefined;
@@ -57,7 +66,7 @@ export async function encodeJpegFrame(data, quality) {
     progressive: false,
     arithmetic: false,
     auto_subsample: false,
-    chroma_subsample: 2,
+    chroma_subsample: 2,   // 4:2:0
     quant_table: 0,
     // Generate consistent Huffman tables for the encoded coefficients.
     optimize_coding: true,

@@ -1,5 +1,10 @@
+// Browser side of the hosted video path: a WebSocket to the Cloudflare relay
+// (/api/camera, see cloud/worker.js), which forwards frames to the ESP32 and
+// so to the FPGA.
 const PROTOCOL = 'esp32-camera-v1';
 
+// Optionally send a message, then wait for one JSON reply.  Rejects on
+// abort, timeout or socket close; listeners are removed either way.
 function receive(socket, signal, timeout, send) {
   return new Promise((resolve, reject) => {
     const lifetime = new AbortController();
@@ -23,6 +28,11 @@ function receive(socket, signal, timeout, send) {
   });
 }
 
+// Open a session and return send(pixels, format, animal) -> Promise<receipt>.
+// Steps: connect (the access key, if any, rides as the second sub-protocol),
+// wait for the relay's "ready" (the ESP32 granted the lease), then measure
+// the offset between this browser's clock and the relay's so one-way times
+// can be estimated.
 export async function connectCloudCamera(token, signal) {
   signal.throwIfAborted();
   const url = new URL('/api/camera', location.href);
@@ -38,6 +48,7 @@ export async function connectCloudCamera(token, signal) {
       const sent = performance.now();
       const clock = await receive(socket, signal, 5000, 'CLOCK');
       if (Number.isFinite(clock?.clockMs)) {
+        // Relay time minus local time at the midpoint of the round trip.
         clockOffset = clock.clockMs - (performance.timeOrigin + (sent + performance.now()) / 2);
       }
     }
@@ -75,6 +86,10 @@ export async function connectCloudCamera(token, signal) {
     });
     signal.addEventListener('abort', () => failAll(signal.reason), { once: true });
 
+    // Each frame: [id u32][format][animal][pixels]; format 16 = RGB565,
+    // 0 = JPEG; animal 255 = no class given.  The receipt resolves with the
+    // relay's answer plus timing estimates; frames with a known animal also
+    // get result.display, the FPGA's LCD drawing time (or null).
     let id = 0;
     const send = (pixels, format = 16, animal = 255) => {
       if (closed) return Promise.reject(closed);

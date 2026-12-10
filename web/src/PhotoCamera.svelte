@@ -1,15 +1,21 @@
 <script>
+  // "Take a picture": opens the device camera, shows a live preview, and on
+  // "Capture photo" grabs one full-resolution frame as a PNG File and passes
+  // it to onCapture (the parent then crops and uploads it like a chosen file).
   import { onDestroy } from 'svelte';
   import { defaultCameraFacing } from './cameraSession.js';
 
   let { disabled = false, onCapture } = $props();
+  // session: aborts everything tied to the open camera; stream: its MediaStream.
   let session, stream;
   let preview = $state();
   let open = $state(false), ready = $state(false), capturing = $state(false), error = $state('');
   let facing = $state(defaultCameraFacing());
 
+  // Close the camera if the parent disables this control (e.g. during an upload).
   $effect(() => { if (disabled) close(); });
 
+  // Stop the camera and reset to the closed state.
   function close() {
     session?.abort();
     session = undefined;
@@ -19,6 +25,8 @@
     open = ready = capturing = false;
   }
 
+  // Ask for camera access and start the preview.  getUserMedia only exists
+  // on secure origins (HTTPS or localhost).
   async function start() {
     error = '';
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -55,6 +63,7 @@
     }
   }
 
+  // Draw the current preview frame to a canvas at the camera's native size.
   function capture() {
     if (!ready || capturing || !preview.videoWidth || !preview.videoHeight) return;
     const { signal } = session;

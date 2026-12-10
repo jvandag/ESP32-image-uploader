@@ -1,10 +1,39 @@
+// Cloudflare Worker + Durable Object: the WebSocket relay between browsers
+// and the ESP32 on the FPGA board.
+//
+// Three kinds of WebSocket client connect, each on its own path:
+//   /api/camera  "phone"   a browser sending its camera frames to the FPGA
+//                          (one at a time, after the ESP32 grants a lease)
+//   /api/device  "device"  the ESP32 (authenticated with DEVICE_TOKEN)
+//   /api/watch   "viewer"  browsers watching the FPGA camera's JPEG stream
+//   /api/camera-config     (plain GET) tells the page if an access key is needed
+//
+// The stateless fetch() handler below checks each request (origin, tokens,
+// firmware protocol) and hands the socket to the single CameraRelay Durable
+// Object, which holds every connection and does all the routing.
+//
+// Binary messages (all integers big-endian):
+//   phone -> device  image: [id u32][format u8][animal u8][payload]
+//                    format 0 = JPEG, 16 = RGB565, 24 = RGB888 (320x320);
+//                    animal 0-3 = class the user claims, 255 = unknown
+//   device -> relay  receipt (7 or 35 bytes): [id u32][status][class][displayed]
+//                    + optional timing fields (see the end of webSocketMessage)
+//                    lease reply (5): [GRANTED/DENIED][lease id u32]
+//                    LCD time (8): [id u32][LCD ms * 10 u32]
+//                    camera status (4): [0x53][camera on][JPEG quality][...]
+//                    camera frame: "CAM1" header (12 bytes + info) then JPEG
+//   relay -> device  lease request (5): [ACQUIRE/RELEASE][lease id u32]
+//                    viewer count (3): [7][count u16];  quality (3): [8][q][0]
 import { DurableObject } from 'cloudflare:workers';
 import { CAMERA_SESSION_MS, CAMERA_TIMEOUT_MESSAGE } from '../web/src/cameraSession.js';
 
 const PIXELS = 320 * 320;
+// Sub-protocol a browser camera page must offer (second entry: its access key).
 const PROTOCOL = 'esp32-camera-v1';
 const CLASSES = ['bird', 'cat', 'dog', 'horse'];
+// Access keys / device tokens: 64 hex characters (256 bits).
 const TOKEN = /^[a-f0-9]{64}$/;
+// How long the ESP32 has to answer a lease request.
 const LEASE_TIMEOUT_MS = 8000;
 const ACQUIRE = 1, RELEASE = 2, GRANTED = 3, DENIED = 4;
 const BUSY_MESSAGE = 'The ESP32 is in use. Try again when the other session ends.';
@@ -30,12 +59,15 @@ const VIEWER_WINDOW = 12;
 const VIEWERS_PACKET = 7, QUALITY_PACKET = 8, CAMERA_STATUS = 0x53;
 const QUALITY_MESSAGE = /^QUALITY (\d{1,3})$/;
 const STREAM_HEADER = 12;
+// Frames the device can have outstanding (1 for protocol 3 firmware).
 function deviceWindow(headers) {
   if (headers.get('X-Camera-Protocol') === '3') return 1;
   const window = Number(headers.get('X-Camera-Window') ?? 3);
   return Number.isInteger(window) ? Math.min(MAX_WINDOW, Math.max(1, window)) : 3;
 }
 
+// Check a phone frame before forwarding it: known format, correct size, and a
+// JPEG must start with SOI (FF D8) and end with EOI (FF D9).
 function validImage(message) {
   if (!(message instanceof ArrayBuffer) || message.byteLength < 6) return false;
   const bytes = new Uint8Array(message);
@@ -46,6 +78,7 @@ function validImage(message) {
   return (format === 16 || format === 24) && size === PIXELS * format / 8;
 }
 
+// Is this device message a camera-stream frame ("CAM1" + JPEG)?
 function cameraFrame(message) {
   if (!(message instanceof ArrayBuffer) || message.byteLength < STREAM_HEADER + 4 || message.byteLength > 200000) return false;
   const bytes = new Uint8Array(message);
@@ -65,6 +98,8 @@ function leasePacket(action, id) {
   return packet.buffer;
 }
 
+// Compare a presented token with the configured secret in constant time
+// (so response timing does not leak how many characters matched).
 function matches(value, secret) {
   if (!TOKEN.test(value ?? '') || !TOKEN.test(secret ?? '')) return false;
   const encoder = new TextEncoder();
@@ -85,6 +120,8 @@ export default {
     if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('WebSocket required', { status: 426 });
     }
+    // Viewers and phones must come from this site's own pages (Origin check;
+    // plain http allowed only for local development).
     if (role === 'viewer') {
       const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
       const origin = `${local && url.protocol === 'http:' ? 'http:' : 'https:'}//${url.host}`;
@@ -93,6 +130,8 @@ export default {
       const protocols = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim());
       const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
       const origin = `${local && url.protocol === 'http:' ? 'http:' : 'https:'}//${url.host}`;
+      // Public deployments need no key; otherwise the key travels as the
+      // second WebSocket sub-protocol.
       const allowed = publicCamera ? protocols.length === 1 :
         protocols.length === 2 && matches(protocols[1], env.CAMERA_TOKEN);
       if (request.headers.get('Origin') !== origin || protocols[0] !== PROTOCOL || !allowed) {
@@ -122,6 +161,7 @@ export class CameraRelay extends DurableObject {
   // after a restart every viewer starts again at 0).
   inflight = new Map();
 
+  // Open viewer sockets (optionally leaving one out, e.g. one that is closing).
   viewers(except) {
     return this.ctx.getWebSockets('viewer').filter(socket => socket !== except && socket.readyState === WebSocket.OPEN);
   }
@@ -142,11 +182,13 @@ export class CameraRelay extends DurableObject {
     return deviceState.camera ? 'live' : 'off';   // FPGA in camera mode with SW13 down, or not
   }
 
+  // The live socket for a role: the device, or the phone that holds a lease.
   socket(role) {
     return this.ctx.getWebSockets(role).find(socket => socket.readyState === WebSocket.OPEN &&
       (role === 'device' || socket.deserializeAttachment()?.leaseId));
   }
 
+  // End a phone's lease and tell the ESP32 the camera slot is free again.
   release(phone) {
     const owner = phone.deserializeAttachment();
     if (!owner?.leaseId) return;
@@ -159,6 +201,7 @@ export class CameraRelay extends DurableObject {
     device.send(leasePacket(RELEASE, owner.leaseId));
   }
 
+  // Release the lease, tell the browser why, and close its socket.
   stopPhone(phone, error, closeCode = 1008) {
     this.release(phone);
     phone.send(JSON.stringify({ error }));
@@ -169,6 +212,13 @@ export class CameraRelay extends DurableObject {
     return session.granted ? CAMERA_TIMEOUT_MESSAGE : 'The ESP32 did not grant permission. Try again.';
   }
 
+  // A new WebSocket.  State that must survive hibernation of the Durable
+  // Object is stored on each socket (serializeAttachment).
+  //   device: replaces any older device connection;
+  //   phone:  refused if another phone holds the lease or frames are still
+  //           pending, else a lease is requested from the ESP32 (answered
+  //           in webSocketMessage; the alarm enforces the timeout);
+  //   viewer: accepted up to MAX_VIEWERS.
   async fetch(request) {
     const role = new URL(request.url).pathname.slice(1);
     const [client, server] = Object.values(new WebSocketPair());
@@ -223,9 +273,12 @@ export class CameraRelay extends DurableObject {
     return new Response(null, { status: 101, headers, webSocket: client });
   }
 
+  // Route one incoming message according to who sent it.
   async webSocketMessage(socket, message) {
     const sender = socket.deserializeAttachment();
     if (sender?.role === 'viewer') {
+      // Viewers send 'ACK' per frame shown (opens the flow-control window)
+      // and 'QUALITY n' to change the stream's JPEG quality.
       if (message === 'ACK') this.inflight.set(sender.connection, Math.max(0, (this.inflight.get(sender.connection) ?? 0) - 1));
       const quality = typeof message === 'string' ? Number(message.match(QUALITY_MESSAGE)?.[1]) : NaN;
       if (quality >= 1 && quality <= 100) {
@@ -242,6 +295,7 @@ export class CameraRelay extends DurableObject {
         this.stopPhone(socket, this.expiryMessage(sender));
         return;
       }
+      // Clock sync request for the page's latency measurements.
       if (message === 'CLOCK') {
         socket.send(JSON.stringify({ clockMs: Date.now() }));
         return;
@@ -255,6 +309,7 @@ export class CameraRelay extends DurableObject {
       const state = device.deserializeAttachment();
       if (state.leaseId !== sender.leaseId) { this.stopPhone(socket, BUSY_MESSAGE); return; }
       const id = new DataView(message).getUint32(0);
+      // Flow control: at most `window` frames may be at the device at once.
       const pending = state.pending ?? [];
       if (pending.length >= (state.window ?? 1)) {
         if (Date.now() - pending[0].since > 25000) device.close(1011, 'FPGA receipt timed out');
@@ -268,6 +323,8 @@ export class CameraRelay extends DurableObject {
       return;
     }
 
+    // ---- from here on the sender is the device ----
+    // Camera frame: fan out to every viewer whose window is not full.
     if (cameraFrame(message)) {
       for (const viewer of this.viewers()) {
         const id = viewer.deserializeAttachment().connection;
@@ -278,12 +335,14 @@ export class CameraRelay extends DurableObject {
       }
       return;
     }
+    // Camera status: whether the FPGA's camera mode is live, and its quality.
     if (message instanceof ArrayBuffer && message.byteLength === 4 && new Uint8Array(message)[0] === CAMERA_STATUS) {
       const [, camera, quality] = new Uint8Array(message);
       socket.serializeAttachment({ ...sender, camera: camera === 1, quality: quality || null });
       this.viewersChanged();
       return;
     }
+    // Lease reply: on GRANTED the phone may send frames for CAMERA_SESSION_MS.
     if (message instanceof ArrayBuffer && message.byteLength === 5) {
       const packet = new DataView(message);
       const action = packet.getUint8(0), leaseId = packet.getUint32(1);
@@ -299,6 +358,7 @@ export class CameraRelay extends DurableObject {
       phone.send(JSON.stringify({ ready: true, timingClock: true, window: sender.window ?? 1 }));
       return;
     }
+    // LCD display time of the frame whose receipt came last.
     if (message instanceof ArrayBuffer && message.byteLength === 8) {
       const view = new DataView(message);
       const phone = this.socket('phone');
@@ -312,6 +372,8 @@ export class CameraRelay extends DurableObject {
       socket.close(1003, 'Invalid ESP32 receipt');
       return;
     }
+    // Receipt: must answer the oldest pending frame.  status bit 0 = delivered
+    // to the FPGA, bit 1 = the `displayed` byte is valid.
     const id = new DataView(message).getUint32(0);
     const [frame, ...rest] = sender.pending ?? [];
     if (!frame || id !== frame.id) {
@@ -332,6 +394,9 @@ export class CameraRelay extends DurableObject {
       result.code = 'jpeg-video-unsupported';
       result.error = 'The FPGA supports RGB565 video only. Turn off JPEG compression.';
     }
+    // Extended receipt: SPI time (us), FPGA processing and classification
+    // time (0.1 ms units, 0xffffffff = not measured), and the device's
+    // arrival / reply timestamps (ms, u64).
     if (message.byteLength === 35) {
       const view = new DataView(message);
       const processing = view.getUint32(11), classification = view.getUint32(15);
@@ -346,6 +411,7 @@ export class CameraRelay extends DurableObject {
     phone.send(JSON.stringify(result));
   }
 
+  // Lease / session timer: stop a phone whose lease request or session expired.
   async alarm() {
     const phone = this.socket('phone');
     if (!phone) return;
@@ -359,6 +425,7 @@ export class CameraRelay extends DurableObject {
     }
   }
 
+  // Clean up after any socket closes; a lost device ends the phone's session.
   webSocketClose(socket) {
     const attachment = socket.deserializeAttachment();
     const role = attachment?.role;

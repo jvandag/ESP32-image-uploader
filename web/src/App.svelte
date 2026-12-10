@@ -39,6 +39,9 @@
   const canPan = $derived(crop && !busy && !loading && (crop.size < width || crop.size < height));
   let pan = $state(null);
 
+  // Drag-to-pan the crop square over the preview (pointer events, so mouse,
+  // touch and pen all work).  travelX/Y: how far, in screen pixels, the crop
+  // can move, which converts a drag distance into the x/y percentage.
   function startPan(event) {
     if (!canPan || !event.isPrimary || event.button !== 0) return;
     const stage = event.currentTarget.parentElement.getBoundingClientRect();
@@ -60,6 +63,7 @@
     if (pan.travelY > 0) y = panPosition(pan.y, event.clientY - pan.clientY, pan.travelY);
   }
 
+  // New x or y percentage after a drag, clamped to 0..100, 0.1% steps.
   function panPosition(start, delta, travel) {
     return Math.round(Math.max(0, Math.min(100, start + 100 * delta / travel)) * 10) / 10;
   }
@@ -68,6 +72,9 @@
     if (pan?.id === event.pointerId) pan = null;
   }
 
+  // Whenever the crop, format or quality changes in preview mode, rebuild the
+  // bytes to upload: raw RGB565/RGB888 at once, or JPEG asynchronously (the
+  // cleanup function cancels a stale encode and frees its preview URL).
   $effect(() => {
     prepared = null;
     preparing = false;
@@ -127,6 +134,7 @@
     return () => { controller.abort(); if (source) URL.revokeObjectURL(source); };
   });
 
+  // Decode a chosen/captured image file and reset the crop to its centre.
   async function loadImage(file) {
     if (!file) return;
     const token = ++generation;
@@ -167,6 +175,9 @@
     } finally { if (token === generation) loading = false; }
   }
 
+  // Upload the prepared image.  Hosted: one frame through the cloud relay.
+  // Local: POST /api/image to the ESP32 (XMLHttpRequest for upload progress),
+  // then poll /api/lcd-timing for the FPGA's LCD drawing time.
   function submit() {
     if (!prepared || busy) return;
     busy = true; error = ''; message = ''; progress = 0;

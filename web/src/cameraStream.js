@@ -8,6 +8,7 @@
 export const STREAM_HEADER = 12;
 export const CLASSES = ['bird', 'cat', 'dog', 'horse'];
 
+// Decode the 12-byte LCD info block that starts at byte `at`.
 function parseLcd(view, at) {
   const flags = view.getUint8(at + 11);
   return {
@@ -24,6 +25,8 @@ function parseLcd(view, at) {
   };
 }
 
+// Split one stream message into its fields and JPEG bytes (null if it is
+// not a valid "CAM1" frame).
 export function parseCameraFrame(buffer) {
   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < STREAM_HEADER + 4) return null;
   const bytes = new Uint8Array(buffer);
@@ -42,6 +45,7 @@ export function parseCameraFrame(buffer) {
   };
 }
 
+// WebSocket URL of the relay's viewer endpoint on this same site.
 export function watchUrl(location) {
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
   return `${local && location.protocol === 'http:' ? 'ws:' : 'wss:'}//${location.host}/api/watch`;
@@ -54,11 +58,13 @@ export function watchUrl(location) {
 // makes each frame smaller, so a slow upload carries more frames per second.
 export const STREAM_QUALITY = { min: 5, max: 95, step: 5, default: 70 };
 
+// The text command a viewer sends to change the quality (null if out of range).
 export function qualityMessage(value) {
   const quality = Math.round(Number(value));
   return quality >= 1 && quality <= 100 ? `QUALITY ${quality}` : null;
 }
 
+// Status text for each camera state the relay reports ('live' shows frames).
 export const CAMERA_STATES = {
   offline: 'The ESP32 is offline.',
   unsupported: 'The ESP32 firmware does not support the camera stream yet.',

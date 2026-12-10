@@ -38,19 +38,21 @@ struct Slot {
   bool ready;          // complete; owned by the loop until it has replied
   uint64_t receivedAt;
 };
+// Session state, shared between the WebSocket task (onSocketEvent) and the
+// Arduino loop; guarded by `mutex`.
 esp_websocket_client_handle_t client;
 SemaphoreHandle_t mutex;
 Slot slots[MaxSlots];
 size_t slotCount;
 size_t fillSlot, sendSlot;   // next slot to fill / to send, in arrival order
-uint32_t activeLease;
-uint8_t leasePacket[5], leaseReply[5];
+uint32_t activeLease;                         // lease id of the browser allowed to send (0: none)
+uint8_t leasePacket[5], leaseReply[5];        // lease request being received / reply to send
 size_t leaseBytes;
-bool processing, disconnected;
-uint32_t displayLease;
+bool processing, disconnected;                // loop is sending a frame to the FPGA; socket down
+uint32_t displayLease;                        // frame whose LCD time is still awaited
 uint8_t displayReceipt[8];
 uint32_t displayDeadline;
-String authorization;
+String authorization;                         // extra HTTP headers for the WebSocket handshake
 
 // Messages to the relay (lease replies, frame receipts, LCD timings), in order.
 // The WebSocket library holds its client lock while it reads a whole incoming
@@ -129,21 +131,28 @@ bool streamReady;
 uint16_t viewers;                // under mutex
 int reportedCamera = -1;         // under mutex; camera offered | quality << 1; -1: not reported on this connection
 
+// Wall-clock time (NTP-set) in ms, for the receipt timestamps the browser
+// uses to estimate one-way delays.
 uint64_t wallTimeMs() {
   timeval now{};
   gettimeofday(&now, nullptr);
   return uint64_t(now.tv_sec) * 1000 + now.tv_usec / 1000;
 }
 
+// Store the low `size` bytes of value, most significant first.
 void writeBigEndian(uint8_t* output, uint64_t value, size_t size) {
   while (size) { output[--size] = value & 255; value >>= 8; }
 }
 
+// A received browser frame still waits for (or is being sent to) the FPGA.
 bool anyReady() {
   for (size_t i = 0; i < slotCount; ++i) if (slots[i].ready) return true;
   return false;
 }
 
+// Forget the browser session and everything queued for it (on connect,
+// disconnect or client teardown).  Call with the mutex held or when no other
+// task can run.
 void clearSession() {
   for (auto& slot : slots) slot.received = 0, slot.ready = false;
   fillSlot = sendSlot = 0;
@@ -196,6 +205,7 @@ void flushOutbox(TickType_t wait, bool fromLoop) {
   }
 }
 
+// Tear down the WebSocket client (serviceCloudCamera reconnects later).
 void disconnectClient() {
   if (clientMutex) xSemaphoreTake(clientMutex, portMAX_DELAY);
   esp_websocket_client_destroy(client);
@@ -205,6 +215,9 @@ void disconnectClient() {
   clearSession();
 }
 
+// Assemble a 5-byte lease packet from the relay.  ACQUIRE is granted only if
+// no other browser holds the lease and no frame is still pending; the reply
+// is left in leaseReply for the loop to send.  RELEASE frees the lease.
 void receiveLease(const esp_websocket_event_data_t& part) {
   const auto offset = static_cast<size_t>(part.payload_offset);
   if (offset == 0) leaseBytes = 0;
@@ -226,6 +239,10 @@ void receiveLease(const esp_websocket_event_data_t& part) {
   }
 }
 
+// WebSocket task callback.  Messages can arrive in several parts
+// (payload_offset); each kind is recognised by its total length: 3-byte
+// viewer/quality packets, 5-byte lease packets, and image frames, which are
+// copied into the next free slot while a lease is active.
 void onSocketEvent(void*, esp_event_base_t, int32_t event, void* payload) {
   if (event == WEBSOCKET_EVENT_CONNECTED || event == WEBSOCKET_EVENT_DISCONNECTED ||
       event == WEBSOCKET_EVENT_CLOSED) {
@@ -296,6 +313,8 @@ void addStats(uint32_t fpgaUs, uint32_t receiptUs) {
 }
 #endif
 
+// Output callback for the ESP32's software JPEG encoder: append to the buffer
+// after the 12-byte CAM1 header, flagging overflow instead of writing past it.
 struct JpegSink { uint8_t* data; size_t size; bool overflow; };
 size_t jpegWrite(void* arg, size_t index, const void* data, size_t len) {
   auto* sink = static_cast<JpegSink*>(arg);
@@ -305,6 +324,8 @@ size_t jpegWrite(void* arg, size_t index, const void* data, size_t len) {
   return len;
 }
 
+// Software encoder task (two run, one per core): raw RGB565 frame from
+// rawFull -> JPEG with a CAM1 header into jpegFull.
 void encodeTask(void*) {
   for (;;) {
     RawFrame raw;
@@ -332,6 +353,8 @@ void encodeTask(void*) {
   }
 }
 
+// Upload task: send each finished JPEG frame to the relay (only while
+// someone is watching), then recycle its buffer.
 void sendTask(void*) {
   for (;;) {
     JpegFrame frame;
@@ -360,6 +383,8 @@ void sendTask(void*) {
 // allocates after it.
 constexpr size_t StreamPsramReserve = MaxSlots * MaxFrameBytes + PsramReserve;
 
+// Allocate the camera-stream buffers and queues in PSRAM and start the
+// encode and send tasks; the stream stays off if memory is short.
 void startStream() {
   if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < StreamPsramNeeded) return;
   auto allocate = [](size_t bytes) {
@@ -435,6 +460,7 @@ uint8_t* streamSink() {
   return nullptr;                            // nothing to evict: drop the new frame
 }
 
+// Class name -> stream class byte (0-3, 0xFE = no animal / unknown).
 uint8_t streamLabel(const char* label) {
   constexpr const char* names[] = {"bird", "cat", "dog", "horse"};
   for (uint8_t index = 0; index < 4; ++index) if (strcmp(label, names[index]) == 0) return index;
@@ -534,6 +560,7 @@ void serviceStream(SpiLink& link, bool spiReady) {
   }
 }
 
+// Class name -> receipt class byte (0-3, 0xFF = none).
 uint8_t classId(const char* classification) {
   constexpr const char* names[] = {"bird", "cat", "dog", "horse"};
   if (classification) {
@@ -553,6 +580,7 @@ extern "C" void transport_ssl_wait_hook() {
   if (mutex && client) flushOutbox(pdMS_TO_TICKS(1000), false);
 }
 
+// See CloudCamera.h.
 void startCloudCamera() {
   if (strncmp(secrets::CLOUD_URL, "wss://", 6) != 0 || strlen(secrets::CLOUD_DEVICE_TOKEN) != 64 ||
       !strlen(secrets::CLOUD_ROOT_CA)) {
@@ -579,6 +607,7 @@ void startCloudCamera() {
   Serial.printf("[cloud] %u video frame buffers\n", static_cast<unsigned>(slotCount));
 }
 
+// See CloudCamera.h.
 bool cloudCameraBusy() {
   if (!mutex) return false;
   xSemaphoreTake(mutex, portMAX_DELAY);
@@ -587,6 +616,9 @@ bool cloudCameraBusy() {
   return busy;
 }
 
+// See CloudCamera.h.  Per call: connect if needed (Wi-Fi up, clock set,
+// at most every 10 s), send the lease reply, forward the oldest received
+// frame to the FPGA and queue its receipt, and service the camera stream.
 void serviceCloudCamera(SpiLink& link, bool spiReady) {
   if (!mutex) return;
   static uint32_t nextAttempt;
